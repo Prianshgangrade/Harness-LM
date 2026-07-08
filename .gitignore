@@ -1,0 +1,26 @@
+# Python environments
+.venv/
+venv/
+env/
+__pycache__/
+*.pyc
+
+# IDEs
+.vscode/
+.idea/
+
+# Large model weights and data
+models/
+outputs/
+results/
+data/
+*.onnx
+*.gguf
+*.bin
+*.safetensors
+
+# Environment variables
+.env
+
+# Jupyter
+.ipynb_checkpoints/
