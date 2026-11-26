@@ -1,0 +1,23 @@
+{
+  "num_samples": 20,
+  "baseline_top3": {
+    "accuracy": 40.0,
+    "precision": 31.944444444444443,
+    "recall": 30.357142857142854,
+    "avg_latency_ms": 7285.789854996256
+  },
+  "new_top10_no_rerank": {
+    "accuracy": 35.0,
+    "precision": 31.111111111111107,
+    "recall": 29.365079365079367,
+    "avg_latency_ms": 10709.896600007778
+  },
+  "new_top10_rerank_top3": {
+    "accuracy": 30.0,
+    "precision": 26.38888888888889,
+    "recall": 25.595238095238095,
+    "avg_latency_ms": 8477.481145001366
+  },
+  "improvement_percentage_rerank_vs_top3": -25.0,
+  "improvement_absolute_rerank_vs_top3": -10.0
+}

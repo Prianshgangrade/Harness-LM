@@ -9,15 +9,46 @@ __pycache__/
 .vscode/
 .idea/
 
-# Large model weights and data
+# Large model weights and raw datasets (ignored by default)
 models/
-outputs/
-results/
-data/
-*.onnx
 *.gguf
 *.bin
 *.safetensors
+*.pt
+*.pth
+*.onnx
+
+# Ignore generated outputs except prebuilt INT8 ONNX encoders, tokenizers, and benchmark metrics
+outputs/*
+!outputs/harness_lm/
+outputs/harness_lm/*
+!outputs/harness_lm/student_onnx/
+outputs/harness_lm/student_onnx/*
+!outputs/harness_lm/student_onnx/student_encoder_quantized.onnx
+!outputs/harness_lm/student_hf/
+outputs/harness_lm/student_hf/*
+!outputs/harness_lm/student_hf/config.json
+!outputs/harness_lm/student_hf/tokenizer.json
+!outputs/harness_lm/student_hf/tokenizer_config.json
+!outputs/harness_lm/training_metrics.json
+!outputs/harness_lm/best_metrics.json
+!outputs/medqa_student_quantized.onnx
+!outputs/medqa_student_hf/
+outputs/medqa_student_hf/*
+!outputs/medqa_student_hf/config.json
+!outputs/medqa_student_hf/tokenizer.json
+!outputs/medqa_student_hf/tokenizer_config.json
+!outputs/medqa_training_plot.png
+
+# Keep MedQA end-to-end evaluation summary
+results/*
+!results/medqa_top10_eval.json
+
+# Ignore large training datasets while keeping MedQA validation set for out-of-the-box evaluation & UI
+data/*
+!data/medqa_raw/
+data/medqa_raw/*
+!data/medqa_raw/val.jsonl
 
 # Environment variables
 .env

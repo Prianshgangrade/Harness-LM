@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "harness-lm"
+version = "0.2.0"
+description = "HARNESS-LM: Edge-optimized RAG with knowledge distillation, ONNX INT8 inference, and offline FAISS + BM25 hybrid retrieval"
+readme = "README.md"
+requires-python = ">=3.9"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+

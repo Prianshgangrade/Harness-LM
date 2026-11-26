@@ -13,13 +13,19 @@ import onnxruntime as ort
 from llama_cpp import Llama
 from tqdm import tqdm
 
+from harness_lm.onnx_utils import encode_onnx_texts, resolve_default_student_paths
+from harness_lm.vector_store import FaissVectorStore
+
 class PubMedQARAG:
     def __init__(
         self,
-        onnx_path: str = "outputs/harness_lm/student_onnx/student_encoder_quantized.onnx",
-        student_hf: str = "outputs/harness_lm/student_hf",
+        onnx_path: str | None = None,
+        student_hf: str | None = None,
         model_path: str = "models/phi-2.Q4_K_M.gguf"
     ):
+        default_onnx, default_hf = resolve_default_student_paths()
+        onnx_path = onnx_path or default_onnx
+        student_hf = student_hf or default_hf
         print("Loading retriever models...")
         self.tokenizer = AutoTokenizer.from_pretrained(student_hf)
         self.student_session = ort.InferenceSession(onnx_path)
@@ -33,19 +39,7 @@ class PubMedQARAG:
         )
 
     def encode_texts(self, texts: List[str]) -> np.ndarray:
-        encoded = self.tokenizer(
-            texts,
-            padding=True,
-            truncation=True,
-            max_length=256,  # Medical texts can be longer
-            return_tensors="np"
-        )
-        inputs = {
-            "input_ids": encoded["input_ids"],
-            "attention_mask": encoded["attention_mask"]
-        }
-        outputs = self.student_session.run(["embeddings"], inputs)
-        return outputs[0]
+        return encode_onnx_texts(texts, self.tokenizer, self.student_session, max_length=256)
 
     def run_generation(self, query: str, context: str) -> str:
         prompt = (
@@ -96,9 +90,10 @@ def main() -> None:
     # Initialize pipeline
     rag = PubMedQARAG()
     
-    # 2. Encode the abstract corpus using our ONNX Student Retriever
-    print("\nEncoding 20 abstracts into the dense vector database...")
+    # 2. Encode the abstract corpus into a local FAISS vector store
+    print("\nEncoding 20 abstracts into the FAISS HNSW vector store...")
     corpus_embeddings = rag.encode_texts(corpus)
+    vector_store = FaissVectorStore(index_type="hnsw").build(corpus, corpus_embeddings)
     
     # 3. Benchmark loop
     correct_count = 0
@@ -110,13 +105,10 @@ def main() -> None:
         question = item["question"]
         ground_truth = item["final_decision"].strip().lower()  # "yes", "no", "maybe"
         
-        # Retrieval
+        # Retrieval via Hybrid (BM25 + FAISS Semantic) search
         q_emb = rag.encode_texts([question])
-        similarities = q_emb @ corpus_embeddings.T
-        scores = similarities[0]
-        top_indices = np.argsort(scores)[::-1][:1]  # Retrieve top 1 abstract
-        
-        retrieved_context = "\n\n".join(corpus[i] for i in top_indices)
+        top_results = vector_store.search(q_emb, top_k=1, query_text=question, mode="hybrid")
+        retrieved_context = "\n\n".join(res["text"] for res in top_results)
         
         # Generation
         generated_answer = rag.run_generation(question, retrieved_context)
