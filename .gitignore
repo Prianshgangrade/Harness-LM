@@ -1,15 +1,36 @@
-# Python environments
+# HARNESS-LM .gitignore
+# Committed artifacts are listed in context/01-architecture.md section 5; everything else that is large,
+# generated or secret stays out of git. Later "!" lines re-include the whitelisted files.
+
+# ---------------------------------------------------------------- Python / packaging / tooling
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
 .venv/
 venv/
 env/
-__pycache__/
-*.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
 
-# IDEs
+# ---------------------------------------------------------------- IDEs / OS
 .vscode/
 .idea/
+.DS_Store
+Thumbs.db
 
-# Large model weights and raw datasets (ignored by default)
+# ---------------------------------------------------------------- secrets / local settings
+.env*
+.streamlit/secrets.toml
+.claude/settings.local.json
+
+# ---------------------------------------------------------------- model weights (anywhere)
 models/
 *.gguf
 *.bin
@@ -18,10 +39,20 @@ models/
 *.pth
 *.onnx
 
-# Ignore generated outputs except prebuilt INT8 ONNX encoders, tokenizers, and benchmark metrics
+# ---------------------------------------------------------------- outputs: only the shipped encoders + metrics
 outputs/*
+!outputs/medqa_student_quantized.onnx
+!outputs/medqa_training_metrics.json
+!outputs/medqa_training_plot.png
+!outputs/artifact_sizes.json
+!outputs/medqa_student_hf/
+outputs/medqa_student_hf/*
+!outputs/medqa_student_hf/config.json
+!outputs/medqa_student_hf/tokenizer.json
+!outputs/medqa_student_hf/tokenizer_config.json
 !outputs/harness_lm/
 outputs/harness_lm/*
+!outputs/harness_lm/*.json
 !outputs/harness_lm/student_onnx/
 outputs/harness_lm/student_onnx/*
 !outputs/harness_lm/student_onnx/student_encoder_quantized.onnx
@@ -30,28 +61,24 @@ outputs/harness_lm/student_hf/*
 !outputs/harness_lm/student_hf/config.json
 !outputs/harness_lm/student_hf/tokenizer.json
 !outputs/harness_lm/student_hf/tokenizer_config.json
-!outputs/harness_lm/training_metrics.json
-!outputs/harness_lm/best_metrics.json
-!outputs/medqa_student_quantized.onnx
-!outputs/medqa_student_hf/
-outputs/medqa_student_hf/*
-!outputs/medqa_student_hf/config.json
-!outputs/medqa_student_hf/tokenizer.json
-!outputs/medqa_student_hf/tokenizer_config.json
-!outputs/medqa_training_plot.png
+# smoke-run artifacts and FAISS caches are never committed (also covered by outputs/* above)
+outputs/*_synthetic/
+faiss_index*/
+*.faiss
 
-# Keep MedQA end-to-end evaluation summary
-results/*
-!results/medqa_top10_eval.json
-
-# Ignore large training datasets while keeping MedQA validation set for out-of-the-box evaluation & UI
+# ---------------------------------------------------------------- data: only the official MedQA validation split
 data/*
 !data/medqa_raw/
 data/medqa_raw/*
 !data/medqa_raw/val.jsonl
 
-# Environment variables
-.env
+# ---------------------------------------------------------------- results: JSON / JSONL / README only
+results/**
+!results/**/
+!results/**/*.json
+!results/**/*.jsonl
+!results/**/README.md
 
-# Jupyter
-.ipynb_checkpoints/
+# scratch outputs of the README smoke checks
+/medqa_check*
+/retriever_check*

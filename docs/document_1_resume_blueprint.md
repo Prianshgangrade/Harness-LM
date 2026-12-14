@@ -1,154 +1,120 @@
-# Document 1: The Production-Grade Resume Blueprint
+# Document 1: Resume Blueprint for HARNESS-LM
 
 > [!IMPORTANT]
-> This document is tailored to the **Qualcomm Orchestrator SDK — Software Engineer** role (Req #3086600). Every bullet is reverse-engineered from your actual HARNESS-LM codebase and then *elevated* to the systems-level language that Qualcomm hiring managers screen for.
+> **Status: metrics are pending regeneration with the fixed pipeline.** The current measured numbers are in
+> the top-level `README.md` (Results section) and in `results/*.json`. Pre-fix numbers, and why they are
+> invalid, are listed only in `results/historical/README.md`. Do not put any number on a resume that you cannot
+> point to in a committed JSON file produced by the current code (with split and n).
+
+This document turns the HARNESS-LM codebase into resume material for ML-systems / on-device inference / ML
+runtime roles. Every bullet describes something the code actually does today.
 
 ---
 
-## Project Title (for your Resume)
+## Project title
 
-**HARNESS-LM: Edge-Optimized Retrieval-Augmented Generation Pipeline with Knowledge Distillation, ONNX Runtime Inference, and Cross-Platform Orchestration**
+**HARNESS-LM: Offline, CPU-First Medical RAG with a Distilled INT8 ONNX Retriever**
 
-> [!TIP]
-> If space is tight, use the short form:
-> **HARNESS-LM — On-Device RAG Pipeline with Model Distillation & Quantized ONNX Inference**
+Short form: **HARNESS-LM — Offline RAG with Knowledge Distillation and INT8 ONNX Inference**
 
----
-
-## Core Tech Stack Line
+## Tech stack line
 
 ```
-C/C++ • Python • ONNX Runtime • FAISS (HNSW/Flat) • PyTorch • CMake • Git • Linux/Windows
-Transformers • llama.cpp (GGUF INT4) • Sentence-Transformers • NumPy • Streamlit
+Python • PyTorch • ONNX / ONNX Runtime • FAISS (HNSW/Flat) • Okapi BM25 • llama-cpp-python (GGUF Q4_K_M)
+Hugging Face Transformers • Sentence-Transformers • NumPy • Streamlit • pytest • ruff
 ```
 
-### How to list it on the resume
-
-> **Technologies:** C/C++, Python, ONNX Runtime, FAISS, PyTorch, CMake, Git, Linux, Windows | ONNX, llama.cpp, HuggingFace Transformers, Sentence-Transformers, NumPy
-
-> [!NOTE]
-> Lead with C/C++ and systems tooling (CMake, ONNX Runtime, Linux/Windows) since the JD explicitly calls for them. Python and ML frameworks are listed second to signal that you understand the full stack.
+Be precise in interviews: the project is Python; it *uses* native runtimes (ONNX Runtime, FAISS, llama.cpp
+through the `llama-cpp-python` bindings) but contains no C/C++ code of its own and no CMake build.
 
 ---
 
-## Resume Bullet Points (X-Y-Z Format)
+## Resume bullets (X-Y-Z format, numbers as placeholders)
 
-Place these under the project title. Replace all `[placeholders]` with your actual measured metrics.
+Fill each `[placeholder]` only from the file named next to it, after the fixed pipeline has regenerated it.
+
+**1 — End-to-end offline RAG pipeline**
+
+> Built an offline, CPU-first RAG pipeline (`harness_lm.pipeline.RAGPipeline`) combining an INT8 ONNX bi-encoder,
+> a FAISS (HNSW/Flat) + Okapi BM25 hybrid index fused with Reciprocal Rank Fusion, optional cross-encoder
+> re-ranking, a retrieval-confidence abstention gate and a 4-bit Phi-2 generator via llama-cpp-python, with
+> dependency injection so every stage is unit-tested with fakes and the system degrades to retrieval-only
+> when the generator or re-ranker is missing.
+
+**2 — Knowledge distillation with leakage-free selection**
+
+> Distilled a 335M-parameter BGE-Large teacher (CLS pooling + query instruction) into a 22.7M-parameter MiniLM
+> student with relational KD followed by contrastive MNRL + KD with teacher-mined hard negatives and
+> false-negative masking; trained on NFCorpus train, selected on dev (untouched baseline included as a
+> candidate), restored the best checkpoint and reported once on test: student INT8 MRR@10
+> `[outputs/harness_lm/training_metrics.json → test.student_int8_onnx.mrr_at_10]` vs teacher
+> `[test.teacher.mrr_at_10]`, n = `[test.n_queries]`.
+
+**3 — ONNX export and INT8 quantization**
+
+> Exported the student to ONNX (opset 17, dynamic batch/sequence axes, TorchScript exporter with
+> `dynamo=False`), verified ORT/PyTorch parity (max abs diff ≤ 1e-4) and applied dynamic INT8 quantization
+> (`QInt8`, per-channel, after `quant_pre_process`), shrinking the encoder to ~23 MB
+> (`[outputs/artifact_sizes.json → fp32_mb / int8_mb]`).
+
+**4 — Domain fine-tuning without leakage**
+
+> Fine-tuned the distilled retriever on MedQA-USMLE question→answer pairs built from the official train split
+> only (deterministic 90/10 hash split with an overlap assertion against official val/test), using MNRL with
+> in-batch + hard negatives and full false-negative masking plus a soft margin term (or Margin-MSE against BGE
+> teacher margins), AdamW with warm-up, gradient accumulation and fp16 autocast; official test answer-string
+> ranking MRR@10 `[results/retriever_eval.json → encoders.medqa_ft.mrr_at_10]`, n = 1273.
+
+**5 — Honest evaluation harness**
+
+> Built an evaluation layer with a non-bypassable leakage guard, greedy deterministic MCQ generation, a strict
+> option-letter parser, closed-book baselines, Wilson 95 % intervals and paired exact McNemar tests, writing
+> provenance-stamped JSON (git commit, encoder hashes, package versions); MedQA RAG accuracy
+> `[results/medqa_rag_eval.json → configs.<name>.accuracy and ci95]` on the official test split.
+
+**6 — Tooling and dashboard**
+
+> Shipped a CLI (`harness-lm ask | eval-medqa | info`), a Streamlit dashboard with corpus switching, retrieval
+> modes, re-ranking, a teacher-vs-student comparison and per-stage latency badges, and an atomic,
+> checksum-validated FAISS index cache keyed by corpus hash, model signature and index type.
 
 ---
 
-### Bullet 1 — End-to-End Pipeline Architecture
+## Where each number comes from
 
-> Architected an end-to-end local Retrieval-Augmented Generation (RAG) pipeline integrating a quantized INT8 ONNX encoder, a persistent **FAISS + Okapi BM25 hybrid vector database/index** (`IndexHNSWFlat` / `IndexFlatIP` + RRF) for **semantic & lexical search**, a cross-encoder re-ranker, and a 4-bit Phi-2 decoder, cutting query retrieval latency from `289.0 ms` (FP32 Teacher) to `3.13 ms` (INT8 Student) with zero inference VRAM required.
-
----
-
-### Bullet 2 — Knowledge Distillation & Contrastive Training
-
-> Engineered a two-phase knowledge distillation framework (L2 embedding alignment → contrastive triplet + in-batch negative learning) that compressed a 335M-parameter BGE-Large teacher encoder into a `21.82 MB` MiniLM-L6 student, achieving `0.5339` MRR@10 on NFCorpus (`beir/nfcorpus/test`) while cutting query latency from `289.00 ms` to `3.13 ms`.
-
----
-
-### Bullet 3 — ONNX Export, Execution Graph Optimization & INT8 Quantization
-
-> Exported the fine-tuned student encoder to ONNX format (opset 17) with dynamic batch and sequence axes, then applied post-training dynamic INT8 quantization via `onnxruntime.quantization`, shrinking binary size by **74.7%** (`86.20 MB` → `21.82 MB`) while retaining **94.9% Val / 96.8% held-out Test MRR@10** (`0.1463 MRR@10` across `1,273` MedQA test queries), enabling edge CPU/NPU deployment.
-
----
-
-### Bullet 4 — Cross-Platform Build & Runtime Integration
-
-> Integrated the quantized ONNX retriever, an in-process **FAISS + BM25 hybrid vector store** (`src/harness_lm/vector_store.py`) with SHA-256 disk persistence (`index.faiss`), and a 4-bit GGUF generative model (`Phi-2`, 2.7B) into a unified Python/C++ runtime via ONNX Runtime execution providers and `llama.cpp`, complete with low-confidence abstention guards.
-
----
-
-### Bullet 5 — Domain-Specific Fine-Tuning & Benchmarking
-
-> Fine-tuned the distilled retriever on MedQA-USMLE (`10,305` train pairs, `max_length=256`) using MNRL with in-batch + hard negatives, gradient accumulation (`effective_batch_size=32`), and FP16 mixed-precision within `1.26 GB` peak GPU VRAM, boosting validation MRR@10 **3.29×** (`0.0480` → `0.1579`) and Recall@10 **3.25×** (`0.1100` → `0.3572`) across `1,145` validation and `1,273` held-out test queries.
-
----
-
-### Bullet 6 — Profiling, Memory Optimization & Observability
-
-> Implemented end-to-end performance profiling (per-stage latency measurement, peak VRAM/RAM tracking via `psutil`, `torch.cuda.max_memory_allocated`) and built an interactive Streamlit dashboard (`app.py`) supporting Demo/MedQA/Custom corpus switching, Hybrid vs. Semantic vs. BM25 search toggles, Cross-Encoder re-ranking, and side-by-side Teacher vs. Student vs. Full RAG evaluation.
-
----
-
-## How to Fill in the Placeholders
-
-| Metric | Where to Find It | Measured Value |
+| Metric | File | Field |
 |---|---|---|
-| ONNX INT8 binary reduction `74.7%` | `86.20 MB` (`medqa_student.onnx`) $\rightarrow$ `21.82 MB` (`medqa_student_quantized.onnx`) | `74.7%` |
-| Distillation MRR@10 `0.5339` | `outputs/harness_lm/training_metrics.json` (`beir/nfcorpus/test`) | `0.5339` |
-| Teacher latency `289.00 ms` | Run `python scripts/search_compare.py`, Teacher query latency | `289.00 ms` |
-| Student latency `3.13 ms` | Run `python scripts/search_compare.py`, Student INT8 latency | `3.13 ms` |
-| Speedup `~92×` | Teacher query latency ÷ Student query latency (`289.00 / 3.13`) | `~92×` (query encode+search) |
-| FP32 ONNX size `86.20 MB` | `outputs/medqa_student.onnx` | `86.20 MB` |
-| INT8 ONNX size `21.82 MB` | `outputs/medqa_student_quantized.onnx` | `21.82 MB` |
-| INT8 MRR@10 retention | `0.1498 / 0.1579` (Val `1,145`) and `0.1463 / 0.1511` (Test `1,273`) | `94.9%` Val / `96.8%` Test |
-| MedQA Fine-Tune Val MRR@10 | `outputs/medqa_training_metrics.json` (`0.0480` $\rightarrow$ `0.1579`) | `+229%` (`3.29×`) |
-| MedQA Fine-Tune Val Recall@10 | `outputs/medqa_training_metrics.json` (`0.1100` $\rightarrow$ `0.3572`) | `+225%` (`3.25×`) |
+| MedQA answer-string ranking (committed encoders) | `results/retriever_eval.json` | `encoders.<key>.mrr_at_10`, `recall_at_10`, `option_accuracy`, `n`, `candidate_pool` |
+| MedQA RAG accuracy vs closed-book | `results/medqa_rag_eval.json` | `configs.<name>.accuracy`, `ci95`, `parse_failure_rate`; `closed_book`; `paired_vs_closed_book` |
+| Distillation (after retraining) | `outputs/harness_lm/training_metrics.json` | `test.teacher`, `test.student_base`, `test.student_best_fp32`, `test.student_int8_onnx` |
+| MedQA fine-tune (after retraining) | `outputs/medqa_training_metrics.json` | `best.val`, `test_fp32`, `test_int8_onnx` |
+| Encoder sizes | `outputs/artifact_sizes.json` | `<variant>.fp32_mb`, `int8_mb`, `reduction_pct` (MB = 10^6 bytes) |
+| Latency | `results/latency.json` (`scripts/search_compare.py --output`) | `models.<name>.p50_ms`, `p95_ms` (≥ 5 warm-up, ≥ 50 timed runs) |
 
-> [!TIP]
-> **Run these commands to get your actual numbers:**
-> ```bash
-> # Get model sizes
-> ls -lh outputs/harness_lm/student_onnx/
-> 
-> # Get distillation metrics
-> cat outputs/harness_lm/training_metrics.json
-> 
-> # Run latency comparison
-> python scripts/search_compare.py
-> 
-> # Run MedQA eval for accuracy numbers
-> python rag_pipeline.py --eval-medqa --num-eval-samples 50
-> ```
+Commands that produce them (see `docs/COMMANDS.md`):
 
----
-
-## Full Resume Block (Copy-Paste Ready)
-
-```
-HARNESS-LM: Edge-Optimized RAG Pipeline with Knowledge Distillation & Quantized ONNX Inference
-Python, PyTorch, ONNX Runtime, FAISS (HNSW/Flat), BM25 Hybrid Search, llama.cpp, HuggingFace Transformers, Streamlit
-
-• Architected an end-to-end local Retrieval-Augmented Generation pipeline integrating a quantized
-  INT8 ONNX encoder, a persistent FAISS vector store (IndexHNSWFlat / IndexFlatIP) fused with Okapi
-  BM25 via Reciprocal Rank Fusion (RRF), a cross-encoder re-ranker, and a 4-bit GGUF Phi-2 decoder
-  running fully offline on CPU/edge hardware with low-confidence abstention.
-
-• Engineered a two-phase knowledge distillation framework (L2 alignment → contrastive learning)
-  compressing a 335M-param BGE-Large teacher into a 21.8 MB MiniLM student, achieving 0.5339 MRR@10
-  on NFCorpus while cutting query retrieval latency from 289.0 ms (Teacher FP32) to 3.13 ms (Student INT8).
-
-• Exported the student encoder to ONNX (opset 17) with dynamic axes and applied dynamic INT8
-  quantization, shrinking binary size by 74.7% (86.20 MB → 21.82 MB) while retaining 94.9% Val / 96.8%
-  held-out Test MRR@10 (0.1463 MRR@10 / 0.3071 Recall@10 across 1,273 MedQA test queries).
-
-• Fine-tuned the distilled retriever on MedQA-USMLE (10,305 train pairs) using MNRL with in-batch +
-  hard negatives, gradient accumulation, and FP16 mixed precision within 1.26 GB GPU VRAM, improving
-  validation MRR@10 3.29× (0.0480 → 0.1579) and Recall@10 3.25× (0.1100 → 0.3572).
-
-• Built a modular Python package (`src/harness_lm/`) and Streamlit diagnostic dashboard with live corpus
-  switching (Demo / MedQA / Custom), Hybrid/Semantic/BM25 toggles, Cross-Encoder re-ranking, and
-  per-stage latency and memory telemetry.
+```bash
+python scripts/eval_retriever.py --split test
+harness-lm eval-medqa --eval-split test
+python scripts/search_compare.py --corpus medqa-val-sample --sample-size 500 --output
+python scripts/distill.py --device cuda
+python scripts/finetune_medqa.py --device cuda
 ```
 
 ---
 
-## Positioning Notes for the Interview
+## Positioning table (ML runtime / orchestration roles)
 
-> [!IMPORTANT]
-> ### Why this framing works for Qualcomm Orchestrator SDK
->
-> | JD Requirement | Your Project Maps To |
-> |---|---|
-> | "AI orchestration frameworks, SDK components" | Your multi-model pipeline orchestrates encoder → FAISS vector store → re-ranker → generator as an execution DAG |
-> | "ML workflow execution, model loading, scheduling" | Your `RAGPipeline.__init__` loads 3 models + loads/builds the FAISS index; `retrieve()` → `generate_answer()` is a scheduled workflow |
-> | "C/C++ codebases to support ML inference" | llama.cpp backend (pure C/C++), ONNX Runtime C++ core, CMake build system |
-> | "ML inference frameworks and runtime components" | ONNX Runtime session management, execution providers, dynamic quantization |
-> | "Debugging, performance analysis" | Per-stage latency instrumentation, VRAM profiling, dashboard benchmarking |
-> | "Quantization or optimization" | Dynamic INT8 quantization, FP16 mixed-precision training, 4-bit GGUF |
-> | "Execution graphs" | ONNX IR with `do_constant_folding`, dynamic axes, opset 17 graph export |
-> | "Shared libraries (DLLs / .so files)" | ONNX Runtime and llama.cpp ship as `.dll`/`.so`; your pipeline links against them |
-> | "Cross-platform development" | Runs on both Windows and Linux; CMake for build portability |
+| Job requirement | What HARNESS-LM actually shows |
+|---|---|
+| Multi-model inference orchestration | `RAGPipeline` sequences encoder → FAISS/BM25 → optional re-ranker → confidence gate → generator, with per-stage `timings_ms` |
+| Model loading and lifecycle | Lazy loading of optional heavy dependencies (torch, llama_cpp, sentence-transformers); `from_defaults` loads only what is asked for |
+| Quantization | Dynamic INT8 (`QInt8`, per-channel) for the encoder; 4-bit GGUF `Q4_K_M` for the generator |
+| Execution graphs | ONNX export with dynamic axes and constant folding; parity check between ORT and PyTorch |
+| Runtime correctness | Per-row ONNX execution so INT8 embeddings do not depend on batch-mates; atomic index cache with checksums |
+| Performance analysis | Warm-up + repeated timing, p50/p95, thread settings recorded (`scripts/search_compare.py`) |
+| Evaluation rigour | Leakage guard, Wilson CIs, McNemar tests, provenance in every results file |
+| Cross-platform | Windows and Linux setup paths; Python 3.10–3.12; prebuilt CPU wheels for llama-cpp-python; FAISS indexes serialized through `faiss.serialize_index` so non-ASCII Windows paths work |
+
+What *not* to claim: a custom native inference engine, a CMake build, NPU deployment, or any speed-up or
+accuracy number that is not in a committed JSON file.

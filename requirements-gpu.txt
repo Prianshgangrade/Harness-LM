@@ -1,0 +1,29 @@
+# HARNESS-LM on a CUDA training machine (distillation / fine-tuning). Inference itself never needs a GPU.
+#
+# Recommended (always gets the CUDA build; replace cu126 by the index for your driver, see below):
+#   pip install torch --index-url https://download.pytorch.org/whl/cu126
+#   pip install -r requirements-gpu.txt
+#   pip install -e . --no-deps
+#   python scripts/check_gpu.py
+#
+# Why the CUDA torch wins: this file lists the CUDA torch *before* pulling in the CPU runtime with
+# `-r requirements.txt`, and adds the PyTorch CUDA index. requirements.txt only asks for `torch>=2.6`, which the
+# CUDA build already satisfies, so pip never swaps it for a CPU build. When torch is not installed yet, pip
+# picks the highest matching version across PyPI and this index; a CUDA wheel such as 2.7.0+cu126 outranks the
+# plain 2.7.0, but a newer PyPI release (CPU-only on Windows) would outrank it -- hence the two-step install
+# above, which pins the CUDA build first. If a CPU torch is already installed, `pip uninstall torch` first.
+#
+# torch>=2.6 is required: transformers 5.x disables PyTorch support on older torch builds.
+# Pick the index that matches your NVIDIA driver (`nvidia-smi` shows the highest CUDA version it supports):
+#   CUDA 12.4 -> https://download.pytorch.org/whl/cu124   (torch 2.6 only)
+#   CUDA 12.6 -> https://download.pytorch.org/whl/cu126   (default below)
+#   CUDA 12.8+ -> https://download.pytorch.org/whl/cu128  (REQUIRED for RTX 50-series / Blackwell, sm_120; torch>=2.7)
+# Older drivers (CUDA 12.1 or 11.x): update the NVIDIA driver; their torch builds stop at 2.5.
+# torch bundles its own CUDA runtime libraries: no nvidia-* pins are needed. ONNX inference stays on the CPU
+# build of onnxruntime (no onnxruntime-gpu). scripts/check_gpu.py warns if the installed torch has no kernels
+# for your GPU or if transformers has disabled PyTorch.
+--extra-index-url https://download.pytorch.org/whl/cu126
+
+torch>=2.6
+
+-r requirements.txt

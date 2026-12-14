@@ -1,146 +1,145 @@
-import os
+"""Build the MedQA retriever fine-tuning data from the official TRAIN split only.
+
+Reads data/medqa_raw/train.jsonl, splits it deterministically by question hash (90% retriever train / 10%
+retriever val for checkpoint selection, `harness_lm.data.hash_split`, salt "harness-lm") and writes
+data/medqa_retriever_{train,val}.jsonl with records `{"query", "positive", "negatives", "qkey"}` plus
+data/medqa_retriever_manifest.json (context/03 section 2). The official val and test splits are never read
+into the output; they are only used to prove that no retriever question overlaps them. Any overlap -> exit 1
+and nothing is written.
+
+Usage:
+    python scripts/preprocess_medqa.py
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+_REPO = Path(__file__).resolve().parents[1]
+if str(_REPO / "src") not in sys.path:
+    sys.path.insert(0, str(_REPO / "src"))
+
+import argparse
+import contextlib
+import hashlib
 import json
-import random
-import numpy as np
+import os
+import tempfile
 
-def main():
-    print("=" * 60)
-    print("Step 1: Loading raw MedQA JSONL files...")
-    print("=" * 60)
+from harness_lm.config import Paths
+from harness_lm.data import (
+    DataError,
+    LeakageError,
+    assert_disjoint,
+    hash_split,
+    load_medqa_split,
+    make_retriever_examples,
+    write_jsonl,
+)
 
-    # Set random seed for reproducibility as requested
-    random.seed(42)
-    np.random.seed(42)
+SOURCE_SPLIT = "train"
+HOLDOUT_FRACTION = 0.1
+SALT = "harness-lm"
+SEED = 42
+NUM_NEGATIVES = 3
+MANIFEST_NAME = "medqa_retriever_manifest.json"
 
-    raw_dir = "data/medqa_raw"
-    # We load train.jsonl and val.jsonl (dev split) for formatting and splitting
-    files_to_load = ["train.jsonl", "val.jsonl"]
-    
-    raw_examples = []
-    for file_name in files_to_load:
-        path = os.path.join(raw_dir, file_name)
-        if not os.path.exists(path):
-            print(f"Warning: File {path} not found. Skipping.")
+
+def manifest_path(paths: Paths) -> Path:
+    """Location of the retriever manifest."""
+    return paths.retriever_manifest
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(payload, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Build retriever train/val files and the manifest; returns the process exit code."""
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.parse_args(argv)
+    paths = Paths()
+
+    try:
+        train = load_medqa_split(SOURCE_SPLIT, paths)
+    except (FileNotFoundError, DataError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    retr_train, retr_val = hash_split(train, HOLDOUT_FRACTION, salt=SALT)
+    print(f"Loaded {len(train)} train questions -> retriever train {len(retr_train)} / val {len(retr_val)}")
+
+    # Leakage check against the official evaluation splits (null = split file not present).
+    overlaps: dict[str, int | None] = {}
+    for split in ("val", "test"):
+        try:
+            official = load_medqa_split(split, paths)
+        except FileNotFoundError:
+            print(f"WARNING: official {split} split not found; overlap_with_official_{split} recorded as null.")
+            overlaps[split] = None
             continue
-            
-        print(f"Loading {path}...")
-        with open(path, 'r', encoding='utf-8') as f:
-            for line in f:
-                if line.strip():
-                    raw_examples.append(json.loads(line))
-                    
-    if not raw_examples:
-        print("\nERROR: No raw MedQA examples loaded. Please run download_medqa.py first.")
-        return
-        
-    print(f"Loaded {len(raw_examples)} raw examples in total.")
+        except DataError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        try:
+            assert_disjoint(train, official, corpus_name="retriever data (train)", eval_name=f"official {split}")
+            overlaps[split] = 0
+        except LeakageError as exc:
+            overlap = len({ex.key for ex in train} & {ex.key for ex in official})
+            overlaps[split] = overlap
+            print(f"ERROR: {exc}", file=sys.stderr)
+    if any(v for v in overlaps.values()):
+        print(f"ERROR: retriever data overlaps official splits {overlaps}; nothing written.", file=sys.stderr)
+        return 1
+    try:
+        assert_disjoint(retr_train, retr_val, corpus_name="retriever train", eval_name="retriever val")
+    except LeakageError as exc:  # impossible by construction of hash_split; guard anyway
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
-    print("\n" + "=" * 60)
-    print("Step 2: Formatting examples for Retriever training...")
-    print("=" * 60)
+    train_path, val_path = paths.retriever_split("train"), paths.retriever_split("val")
+    n_train = write_jsonl(train_path, make_retriever_examples(retr_train, num_negatives=NUM_NEGATIVES, seed=SEED))
+    n_val = write_jsonl(val_path, make_retriever_examples(retr_val, num_negatives=NUM_NEGATIVES, seed=SEED))
+    manifest = {
+        "source_split": SOURCE_SPLIT,
+        "holdout_fraction": HOLDOUT_FRACTION,
+        "salt": SALT,
+        "seed": SEED,
+        "num_negatives": NUM_NEGATIVES,
+        "train": n_train,
+        "val": n_val,
+        "overlap_with_official_val": overlaps["val"],
+        "overlap_with_official_test": overlaps["test"],
+        "sha256": {
+            "source": _sha256(paths.medqa_split(SOURCE_SPLIT)),
+            "train": _sha256(train_path),
+            "val": _sha256(val_path),
+        },
+    }
+    out = manifest_path(paths)
+    _write_json_atomic(out, manifest)
+    print(f"[ok] {train_path} ({n_train}), {val_path} ({n_val}), manifest {out}")
+    print(f"Overlap with official val/test: {overlaps['val']} / {overlaps['test']}")
+    return 0
 
-    formatted_examples = []
-    
-    for example in raw_examples:
-        query = example.get("question", "")
-        correct_idx = example.get("answer_idx", "")
-        correct_answer = example.get("answer", "")
-        options = example.get("options", [])
-        
-        # Identify incorrect options
-        incorrect_options = []
-        for opt in options:
-            # Check if key matches the correct answer index
-            if opt.get("key") != correct_idx:
-                incorrect_options.append(opt.get("value", ""))
-                
-        # Sample exactly 3 incorrect answers
-        if len(incorrect_options) >= 3:
-            negatives = random.sample(incorrect_options, 3)
-        else:
-            # Fallback if there are fewer options (should not happen for standard 5-option MedQA)
-            negatives = incorrect_options
-            
-        formatted_examples.append({
-            "query": query,
-            "positive": correct_answer,
-            "negatives": negatives
-        })
-
-    # Shuffle the dataset to mix train/dev splits before the 90/10 split
-    random.shuffle(formatted_examples)
-
-    # Split into train/val (90/10)
-    total_count = len(formatted_examples)
-    split_idx = int(total_count * 0.9)
-    train_data = formatted_examples[:split_idx]
-    val_data = formatted_examples[split_idx:]
-
-    print(f"Total formatted examples: {total_count}")
-    print(f" - Train split size (90%): {len(train_data)}")
-    print(f" - Val split size (10%): {len(val_data)}")
-
-    # 5. Save as data/medqa_retriever_train.jsonl and data/medqa_retriever_val.jsonl
-    print("\n" + "=" * 60)
-    print("Step 3: Saving formatted retriever splits...")
-    print("=" * 60)
-
-    output_dir = "data"
-    os.makedirs(output_dir, exist_ok=True)
-    
-    train_path = os.path.join(output_dir, "medqa_retriever_train.jsonl")
-    val_path = os.path.join(output_dir, "medqa_retriever_val.jsonl")
-
-    # Save Train Split
-    print(f"Saving to {train_path}...")
-    with open(train_path, 'w', encoding='utf-8') as f:
-        for ex in train_data:
-            f.write(json.dumps(ex, ensure_ascii=False) + '\n')
-            
-    # Save Val Split
-    print(f"Saving to {val_path}...")
-    with open(val_path, 'w', encoding='utf-8') as f:
-        for ex in val_data:
-            f.write(json.dumps(ex, ensure_ascii=False) + '\n')
-
-    # 6. Print statistics: total positive pairs, average negatives per query
-    print("\n" + "=" * 60)
-    print("Step 4: Summary Statistics")
-    print("=" * 60)
-    
-    # Calculate stats for train and val combined
-    total_positives = len(formatted_examples)
-    avg_negatives = sum(len(ex["negatives"]) for ex in formatted_examples) / total_positives if total_positives > 0 else 0.0
-    
-    print(f"Overall Dataset:")
-    print(f" - Total positive pairs: {total_positives}")
-    print(f" - Average negatives per query: {avg_negatives:.4f}")
-    
-    # Split-specific stats
-    train_positives = len(train_data)
-    train_avg_neg = sum(len(ex["negatives"]) for ex in train_data) / train_positives if train_positives > 0 else 0.0
-    val_positives = len(val_data)
-    val_avg_neg = sum(len(ex["negatives"]) for ex in val_data) / val_positives if val_positives > 0 else 0.0
-    
-    print(f"\nTrain Split:")
-    print(f" - Positive pairs: {train_positives}")
-    print(f" - Average negatives per query: {train_avg_neg:.4f}")
-    
-    print(f"\nValidation Split:")
-    print(f" - Positive pairs: {val_positives}")
-    print(f" - Average negatives per query: {val_avg_neg:.4f}")
-
-    # 7. Show 2 sample formatted examples
-    print("\n" + "=" * 60)
-    print("Step 5: Formatted Sample Examples (First 2 from train split)")
-    print("=" * 60)
-    for i in range(min(2, len(train_data))):
-        print(f"\n--- Sample {i+1} ---")
-        print(json.dumps(train_data[i], indent=2))
-        
-    print("\n" + "=" * 60)
-    print("Preprocessing Complete!")
-    print("=" * 60)
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

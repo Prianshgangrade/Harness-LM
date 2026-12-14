@@ -1,87 +1,321 @@
-# HARNESS-LM: Edge-Optimized RAG with Knowledge Distillation & ONNX Inference
+# HARNESS-LM
 
-HARNESS-LM is an edge-optimized Retrieval-Augmented Generation (RAG) pipeline designed to bring powerful LLM question-answering to resource-constrained environments (like mobile/NPU). It demonstrates advanced model compression, quantization, and cross-platform runtime integration.
+Offline, CPU-first retrieval-augmented question answering for medical multiple-choice and free-text questions,
+plus the training pipeline that produces its retriever.
 
-## 🚀 Key Features
+- **Retriever:** a MiniLM student (`sentence-transformers/all-MiniLM-L6-v2`, 22.7M parameters) distilled from
+  `BAAI/bge-large-en-v1.5` on BEIR NFCorpus, fine-tuned on MedQA-USMLE question→answer pairs, exported to ONNX
+  (opset 17) and dynamically quantized to INT8 (`QInt8`, per-channel, after `quant_pre_process`). Each committed
+  INT8 encoder is ~23 MB on disk (22,877,618 bytes; MB = 10^6 bytes).
+- **Search:** FAISS (HNSW or Flat, inner product on unit vectors) + Okapi BM25, fused with Reciprocal Rank
+  Fusion (equal weights, `rrf_k = 60`); optional cross-encoder re-ranking
+  (`cross-encoder/ms-marco-MiniLM-L-6-v2`).
+- **Abstention gate:** retrieval is confident when the best cosine similarity is ≥ 0.40, or when the best BM25
+  score is ≥ 3.0 and the top result contains at least half of the query's distinct terms. Otherwise the system
+  answers "Insufficient evidence in the indexed corpus …" and does not call the generator (`--no-abstain`
+  turns this off).
+- **Generator:** Phi-2 (2.7B) as a 4-bit `Q4_K_M` GGUF through `llama-cpp-python`, with prompts fitted to the
+  context window by the generator's own tokenizer. Without Phi-2 the system degrades to retrieval-only.
+- **Surfaces:** the `harness-lm` CLI (also `python rag_pipeline.py`), a Streamlit dashboard (`app.py`), and
+  evaluation scripts that write JSON under `results/`.
 
-- **Knowledge Distillation:** Compresses a large 335M-parameter dense retriever (BGE-Large) into a highly efficient 22.8MB MiniLM student model using a two-phase distillation process (L2 alignment $\rightarrow$ contrastive learning).
-- **Offline FAISS Vector Store & Hybrid Retrieval (BM25 + Semantic):** Indexes L2-normalized dense embeddings in a local, in-process **FAISS** vector store (`IndexHNSWFlat` / `IndexFlatIP`) paired with Okapi **BM25** lexical search and Reciprocal Rank Fusion (RRF) in `src/harness_lm/vector_store.py`, with disk persistence (`index.faiss` + SHA-256 cache validation) and low-confidence abstention.
-- **Edge Deployment via ONNX:** The student encoder is exported to ONNX (opset 17) with dynamic axes and optimized using post-training INT8 quantization, achieving a **74.7% size reduction** (86.2MB $\rightarrow$ 21.8MB) while retaining accuracy (0.53 MRR@10 on NFCorpus distillation).
-- **Domain-Specific Fine-Tuning:** The retriever is fine-tuned on the MedQA-USMLE dataset (`scripts/finetune_medqa.py`) using Multiple-Negatives Ranking Loss (in-batch + hard negatives), gradient accumulation, and FP16 mixed-precision at `max_length=256`.
-- **Cross-Platform Inference:** Integrates the quantized ONNX retriever, FAISS + BM25 hybrid retrieval, and a 4-bit GGUF generative LLM (Phi-2, 2.7B parameters) using **ONNX Runtime execution providers** and a **C++ inference backend** via `llama.cpp`.
-- **Latency & Profiling Dashboard:** Includes a Streamlit dashboard (`app.py`) for side-by-side Teacher (FP32), Student (INT8), and Full RAG comparison with corpus switching (Demo / MedQA / Custom), Hybrid vs. Semantic vs. BM25 toggles, Cross-Encoder re-ranking, and evaluation charts.
+> **Medical disclaimer.** For research and demo use only. Answers are not medical advice. The CLI and the
+> dashboard print this disclaimer with every answer.
 
-## 🛠️ Architecture
+All commands and flags: **[docs/COMMANDS.md](docs/COMMANDS.md)** (it supersedes the old `COMMANDS.pdf`).
 
-1. **Retrieval (Student ONNX + FAISS + BM25 Hybrid Store):** An INT8-quantized `MiniLM-L6` embedding model hosted via ONNX Runtime encodes queries into 384-d unit vectors and executes **semantic similarity search** in a local **FAISS** vector store (`IndexHNSWFlat` / `IndexFlatIP`), fused with Okapi **BM25** lexical scores via Reciprocal Rank Fusion (RRF).
-2. **Re-ranking:** A cross-encoder re-ranker (`cross-encoder/ms-marco-MiniLM-L-6-v2`) scores and sorts the top candidates.
-3. **Generation (C++ Backend):** A 4-bit quantized Phi-2 LLM processes the query and retrieved context (with low-confidence guarding) to generate grounded answers.
+## Quick start (inference, CPU, no training)
 
-## 📁 Project Structure
+Requires Python 3.10–3.12 (3.13+ lacks wheels for parts of the stack). The INT8 encoders, their tokenizers and
+the official MedQA `val` split are committed; you only download Phi-2 (and optionally the cross-encoder).
 
-```text
-├── src/harness_lm/          # Core package (vector_store.py, onnx_utils.py, pipeline.py)
-├── outputs/                 # Prebuilt INT8 ONNX student encoders, tokenizers & metrics
-├── data/medqa_raw/val.jsonl # MedQA clinical validation passages (1,272 docs)
-├── scripts/                 # Model download utility + optional training/eval scripts
-├── tests/                   # Unit and ONNX integration tests
-├── app.py                   # Interactive Streamlit RAG comparison & profiling dashboard
-├── rag_pipeline.py          # Root CLI entrypoint
-└── COMMANDS.pdf             # Printable setup & usage command guide for cloning/running
-```
+### Windows (PowerShell)
 
-## ⚙️ Quick Start (No Training Required)
-
-Pre-distilled and MedQA fine-tuned **INT8 ONNX student encoders** (`~22.9 MB`), their tokenizers, and the MedQA validation passages are already included in this repository. You only need to install dependencies and download the quantized Phi-2 generator model (`~1.79 GB`).
-
-> 📄 See **[`COMMANDS.pdf`](./COMMANDS.pdf)** for full OS-specific setup instructions, troubleshooting, and all CLI options.
-
-### Requirements
-- Python 3.9+
-- Git
-- C++ Build Tools / CMake (only needed if `pip` cannot fetch a prebuilt `llama-cpp-python` wheel for your platform)
-- Windows / Linux / macOS
-
-```bash
-# 1. Clone the repository
+```powershell
 git clone https://github.com/Prianshgangrade/Harness-LM.git
 cd Harness-LM
-
-# 2. Create and activate a virtual environment
-python -m venv .venv
-# Windows PowerShell: .\.venv\Scripts\Activate.ps1
-# Linux / macOS:      source .venv/bin/activate
-
-# 3. Install dependencies and the local harness_lm package
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-# Or on Windows with NVIDIA CUDA 12.4 GPU:
-# pip install -r requirements-windows-cuda.txt
-pip install -e . --no-build-isolation --no-deps
-
-# 4. Download the 4-bit Phi-2 GGUF generator (~1.79 GB, one-time setup)
+pip install -e . --no-deps
 python scripts/download_model.py
-
-# 5. Run unit tests, CLI RAG, or the interactive Streamlit dashboard
-python -m unittest discover -s tests -v
-python rag_pipeline.py --query "How do we speed up and compress models for edge devices?"
+python scripts/download_model.py --reranker --skip-phi2
+harness-lm ask "How does INT8 quantization shrink models?"
 streamlit run app.py
 ```
 
-### Optional: Re-Train / Re-Distill From Scratch
-Only needed if you want to reproduce distillation or fine-tuning yourself:
+### Linux / macOS
+
 ```bash
-python scripts/distill.py
-python scripts/quantize_onnx.py
-python scripts/download_medqa.py
-python scripts/preprocess_medqa.py
-python scripts/finetune_medqa.py
+git clone https://github.com/Prianshgangrade/Harness-LM.git
+cd Harness-LM
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+pip install -e . --no-deps
+python scripts/download_model.py
+harness-lm ask "How does INT8 quantization shrink models?"
+streamlit run app.py
 ```
 
-## 📊 Performance Metrics
+`requirements.txt` installs the CPU runtime plus every optional extra (re-ranking, Phi-2, app, training) and
+pulls the prebuilt llama-cpp-python CPU wheel from `https://abetlen.github.io/llama-cpp-python/whl/cpu`.
+Alternatively install the package with explicit extras (add the same `--extra-index-url` for llama-cpp-python):
 
-- **Compression (Retriever):** `BAAI/bge-large-en-v1.5` (335M) $\rightarrow$ `MiniLM-L6` ONNX FP32 (`86.20 MB`) $\rightarrow$ INT8 (`21.82 MB`, **74.7% ONNX reduction**).
-- **Query Latency:** `3.13 ms` (MedQA INT8 ONNX student + Hybrid FAISS/BM25) vs. `289.00 ms` (Teacher FP32 baseline in `scripts/search_compare.py`).
-- **Distillation (`beir/nfcorpus/test`):** **`0.5339 MRR@10`** distilled student checkpoint.
-- **MedQA Fine-Tuning & INT8 Retention (`MNRL + Soft Margin 0.15`, `max_length=256`):**
-  - **Full Validation (`1,145` queries):** `0.0480` $\rightarrow$ **`0.1579 MRR@10`** (`0.1100` $\rightarrow$ **`0.3572 Recall@10`**); INT8 ONNX retains **`0.1498 MRR@10`** (`94.9%` of FP32) and **`0.3328 Recall@10`** (`0.3336` in Hybrid `lw=0.35`).
-  - **Held-Out Test (`1,273` queries):** **`0.1511 MRR@10`** / `0.3119 Recall@10` (FP32), with INT8 ONNX retaining **`0.1463 MRR@10`** (**96.8% retention**) and **`0.3071 Recall@10`**.
+```bash
+pip install -e ".[dev,rerank,llm,app,train]" --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+```
+
+Useful variants:
+
+```bash
+harness-lm ask "What is the first-line treatment of gonorrhea?" --corpus medqa-memory --mode hybrid --top-k 3
+harness-lm ask "How does BM25 rank documents?" --no-generate --json
+harness-lm ask "How does INT8 quantization shrink models?" --rerank
+harness-lm info
+python rag_pipeline.py --query "How do we speed up and compress models for edge devices?"
+```
+
+`--corpus medqa-memory` needs the official train split (`python scripts/download_medqa.py`); its passages are
+"Clinical case … / Correct answer …" records built from **train** questions only. `harness-lm info` shows the
+resolved paths, which artifacts exist, package versions and thread settings. Environment overrides:
+`HARNESS_LM_ROOT`, `HARNESS_LM_N_THREADS`, `HARNESS_LM_N_GPU_LAYERS` (Phi-2 layer offload with a CUDA build of
+llama.cpp); `HF_HUB_OFFLINE=1` is honoured.
+
+## Retraining on a GPU
+
+Inference never needs a GPU. Retraining does, and it is required before MedQA retriever numbers can be published
+for a leakage-free model (see "About the committed encoders" below). Install the CUDA build of torch first,
+exactly as `requirements-gpu.txt` explains (two steps, so pip cannot swap in a CPU torch):
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cu126
+pip install -r requirements-gpu.txt
+pip install -e . --no-deps
+python scripts/check_gpu.py
+```
+
+Pick the PyTorch index that matches your driver (`nvidia-smi`): `cu126` (default), `cu124` (torch 2.6 only), or
+`cu128`, which RTX 50-series (Blackwell) cards require. torch 2.6 or newer is required, because transformers 5.x
+turns PyTorch off on older builds. `scripts/check_gpu.py` warns when the installed torch has no kernels for your
+GPU or when transformers cannot use it. Then:
+
+```bash
+# 1. Distil BGE-Large -> MiniLM on NFCorpus (train / select on dev / report once on test)
+python scripts/distill.py --device cuda
+# 2. Official MedQA splits -> data/medqa_raw/{train,val,test}.jsonl
+python scripts/download_medqa.py
+# 3. Retriever pairs from the official TRAIN split only (90/10 hash split, overlap assertion)
+python scripts/preprocess_medqa.py
+# 4. Fine-tune the distilled student (select on the 10% train holdout, score official test once)
+python scripts/finetune_medqa.py --device cuda
+# 5. Re-measure with the new artifacts
+python scripts/eval_retriever.py --split test
+harness-lm eval-medqa --eval-split test
+```
+
+`distill.py` and `finetune_medqa.py` restore the best checkpoint, export FP32 ONNX, quantize to INT8, verify
+ONNX/PyTorch parity, and write `outputs/harness_lm/training_metrics.json`, `outputs/medqa_training_metrics.json`
+and `outputs/artifact_sizes.json`. `finetune_medqa.py` starts from the weights written by `distill.py`
+(the committed `student_hf` folder holds only config and tokenizer). `scripts/quantize_onnx.py` re-quantizes an
+existing FP32 export. A CPU smoke run that never touches the shipped artifacts:
+
+```bash
+python scripts/distill.py --synthetic --device cpu
+```
+
+## Evaluation methodology
+
+- **Splits (never violated).** MedQA retriever training uses the official `train` split minus a 10 % hash
+  holdout; checkpoint selection uses that holdout; the RAG knowledge corpus is the case memory of `train`;
+  results are reported once on the official `test` split (default) or `val`. NFCorpus: train on `train`,
+  select on `dev`, report on `test`. Official MedQA `train`/`val`/`test` share zero questions.
+- **Leakage guard.** Every scored evaluation calls `data.assert_disjoint(corpus, eval)` first and records
+  `{"corpus_questions", "eval_questions", "overlap": 0}` in the results JSON; overlap raises `LeakageError` and
+  there is no bypass flag. Answer-bearing passages are produced only by `data.case_memory_passage`.
+- **Answer-string ranking.** `scripts/eval_retriever.py` ranks a fixed pool of every distinct gold answer of
+  all MedQA splits on disk by cosine similarity to the question (MRR@10, Recall@10 of the question's own gold
+  answer) and reports option accuracy (the gold option scores highest among the question's own options). It is
+  semantic-only answer-string ranking, not passage retrieval.
+- **MedQA RAG.** `harness-lm eval-medqa` answers each question with Phi-2 greedily (`temperature=0.0`, fixed
+  seed, max 16 tokens), parses the option letter with `generation.parse_option_letter` (unparseable = wrong and
+  counted as a parse failure), and compares each retrieval configuration with a closed-book baseline (same
+  prompt, no context).
+- **Statistics.** Accuracy is reported with n and a Wilson 95 % interval; configurations are compared with the
+  paired exact McNemar test (a difference is called an improvement only at p < 0.05); no relative-improvement
+  percentages; every results file carries a provenance block (command, git commit, encoder hashes, package
+  versions).
+
+## Results
+
+All numbers below are read from committed JSON written by the current code; each table cites its file.
+
+### Retriever: MedQA answer-string ranking
+
+Source: `results/retriever_eval.json` (`python scripts/eval_retriever.py --split test`). Split `test` (official
+MedQA test), n = 1273 questions per encoder, candidate pool = 10080 distinct answer strings, INT8 ONNX encoders
+as committed, semantic ranking only.
+
+| Encoder | MRR@10 | Recall@10 | Option accuracy | n |
+|---|---|---|---|---|
+| `medqa_ft` (MedQA fine-tuned INT8) | 0.0404 | 0.1092 | 0.2255 | 1273 |
+| `distilled` (NFCorpus-distilled INT8) | 0.0149 | 0.0330 | 0.1940 | 1273 |
+
+Option accuracy has five options per question, so chance is one in five.
+
+### MedQA RAG with Phi-2 (official test split)
+
+<!-- MEDQA_RAG_TABLE:BEGIN -->
+The numbers for this table come from `results/medqa_rag_eval.json` (`harness-lm eval-medqa --eval-split test`);
+they are filled in once that evaluation has finished.
+<!-- MEDQA_RAG_TABLE:END -->
+
+### About the committed encoders
+
+The committed INT8 encoders were trained by the **pre-fix** training scripts: the MedQA student was fine-tuned
+on data that included roughly nine in ten of the official MedQA `val` questions, and the distilled student was
+trained and selected on NFCorpus `test` queries (and exported from the last epoch, not the best). They must be
+retrained with the fixed scripts on a GPU ("Retraining on a GPU" above). The `test`-split numbers above remain
+valid **as a measurement of the committed artifacts**, because the official MedQA `test` split was never used
+in any training or selection; numbers on MedQA `val` would not be valid for the committed MedQA student.
+
+Pre-fix numbers and the reasons they are invalid: [results/historical/README.md](results/historical/README.md).
+
+## Repository layout
+
+```text
+CLAUDE.md  README.md  pyproject.toml  requirements.txt  requirements-gpu.txt  app.py  rag_pipeline.py
+context/          ground truth: architecture, API contracts, data models, domain rules
+harness/          features.json, progress.md, verify_local.py, quality_gate.sh, hooks/, doc_claims.json
+docs/             COMMANDS.md + interview/explainer documents (docs/archive = untouched originals)
+src/harness_lm/   config data vector_store onnx_utils prompts generation rerank pipeline evaluation
+                  training ui cli
+scripts/          download_model download_medqa preprocess_medqa distill finetune_medqa quantize_onnx
+                  eval_retriever eval_pubmedqa search_compare check_gpu
+tests/            conftest.py + test_<area>.py (test names carry the feature id, e.g. test_RET_002_*)
+outputs/          committed INT8 students, tokenizers, metrics JSON
+data/medqa_raw/   val.jsonl committed; train/test downloaded by scripts/download_medqa.py
+models/           Phi-2 GGUF + local cross-encoder (gitignored)
+results/          evaluation JSON (committed); results/historical = pre-fix numbers, explained
+```
+
+## Testing on your machine
+
+Every feature in `harness/features.json` has a test command, and all of them can run on your machine. The
+steps below go from the fastest checks to the GPU-only ones. Run them from the repository root with the venv
+activated (Windows: `.\.venv\Scripts\Activate.ps1`; Linux: `source .venv/bin/activate`).
+
+### 0. Install the test tools
+
+```bash
+pip install "pytest>=8" "ruff>=0.6"
+python harness/verify_local.py all
+```
+
+`verify_local.py all` checks the Python version, the dependencies, the committed artifacts and the ONNX
+encoders, and writes nothing. `python harness/verify_local.py hardware` also checks Phi-2, llama-cpp-python and
+CUDA.
+
+### 1. Offline unit tests (CPU, a few minutes, no downloads)
+
+```bash
+python -m pytest -m "not network and not model and not gpu"
+bash harness/quality_gate.sh --quick
+```
+
+The quality gate runs ruff (lint and format), the boundary checks B1–B6, the `features.json` integrity check and
+pytest for each area. On Windows, run `bash` from Git Bash.
+
+### 2. Network tests (downloads MedQA and the cross-encoder into temporary folders)
+
+```bash
+python -m pytest -m "network"
+bash harness/quality_gate.sh
+```
+
+### 3. Phi-2 tests (CPU, about 5–10 minutes)
+
+```bash
+python scripts/download_model.py
+python -m pytest -m "model" --no-skips
+```
+
+These load `models/phi-2.Q4_K_M.gguf` for real. They cover deterministic greedy decoding, MCQ parsing,
+context-window fitting, `harness-lm ask`, a small `eval-medqa` run and the dashboard with generation.
+
+### 4. Every feature at once
+
+```bash
+python harness/run_features.py
+python harness/run_features.py --all
+python harness/run_features.py retrieval CLI-003
+python harness/hooks/dispatch.py status
+```
+
+`run_features.py` runs each feature's `test_cmd` exactly as written in `harness/features.json` and prints a
+PASS/FAIL table. By default it skips the Phi-2 and GPU areas; `--all` includes them, and you can also name areas
+or feature ids. Add `-v` to see the output of failing features. It never edits `features.json`.
+
+### 5. End-to-end smoke tests by hand
+
+```bash
+harness-lm info
+harness-lm ask "How does INT8 quantization shrink models?"
+harness-lm ask "What model of car should I buy?"
+python rag_pipeline.py --query "How do we speed up and compress models for edge devices?"
+python scripts/download_medqa.py
+harness-lm ask "What is the first-line treatment of gonorrhea?" --corpus medqa-memory --rerank
+harness-lm eval-medqa --eval-split test --limit 20 --output medqa_check.json
+python scripts/eval_retriever.py --split test --output retriever_check.json
+python scripts/distill.py --synthetic --device cpu
+streamlit run app.py
+```
+
+The off-topic car question should be refused before Phi-2 is called ("Insufficient evidence ..."), because its
+retrieval confidence is low. The synthetic distillation run writes only to `outputs/harness_lm_synthetic/`.
+`eval-medqa` and `eval_retriever.py` without `--output` overwrite the committed files in `results/`, so pass
+`--output` with a scratch path when you only want to check that they run.
+
+### 6. GPU machine: training and the GPU features
+
+```bash
+python scripts/check_gpu.py
+python harness/verify_local.py gpu
+python -m pytest tests/test_gpu_training.py -k GPU_002 --no-skips
+python scripts/distill.py --device cuda
+python -m pytest tests/test_gpu_training.py -k GPU_003 --no-skips
+python scripts/download_medqa.py
+python scripts/preprocess_medqa.py
+python scripts/finetune_medqa.py --device cuda
+python -m pytest tests/test_gpu_training.py -k GPU_004 --no-skips
+python scripts/eval_retriever.py --split test
+harness-lm eval-medqa --eval-split test --corpus-split train
+python -m pytest tests/test_gpu_training.py -k GPU_005 --no-skips
+bash harness/quality_gate.sh --hardware
+```
+
+GPU-002 runs one mixed-precision training step on CUDA. GPU-003 and GPU-004 check the artifacts written by the
+real distillation and fine-tuning runs. GPU-005 passes only after both evaluations are regenerated with the
+retrained encoders and the README tables cite them; `--limit N` shortens the Phi-2 evaluation (about 30 s per
+question on an 8-core CPU, faster with `HARNESS_LM_N_GPU_LAYERS` and a CUDA build of llama.cpp).
+
+Pytest markers: `network` (downloads a Hugging Face model or dataset), `model` (needs
+`models/phi-2.Q4_K_M.gguf` and llama-cpp-python), `gpu` (needs CUDA). Unit tests use fakes
+(`tests/conftest.py`) and download nothing unless marked. `--no-skips` turns every skip into a failure.
+
+## Project harness
+
+The repository is developed with an agent harness:
+
+- `CLAUDE.md` — operating manual (working protocol, non-negotiable rules: no leakage, honest numbers,
+  deterministic evaluation, retrieval-only degradation).
+- `context/` — ground truth: `01-architecture.md` (modules, data flow, artifacts, decisions),
+  `02-api-contracts.md` (public signatures), `03-data-models.md` (JSONL and results schemas),
+  `04-domain-rules.md` (split policy, retrieval/abstention/parsing rules, boundary rules B1–B6, reporting rules).
+- `harness/` — `features.json` (feature list with test commands), `progress.md` (handoff),
+  `quality_gate.sh`, `verify_local.py`, `run_features.py`, `hooks/dispatch.py` (`check-boundaries`,
+  `check-features`) and `doc_claims.json` (claims that documentation must not repeat).
+
+## License
+
+MIT.

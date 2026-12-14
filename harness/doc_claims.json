@@ -1,0 +1,16 @@
+{
+  "description": "Claims contradicted by the code or by committed artifacts (see results/historical/README.md). DOC-004 fails if any pattern matches a line of docs/*.md (docs/archive/ excluded) unless that line also contains the word 'historical'. Patterns are Python regular expressions. Human-owned: propose changes, do not edit to make a test pass.",
+  "scope": {"include": ["docs/*.md", "README.md"], "exclude": ["docs/archive/"]},
+  "exempt_line_word": "historical",
+  "claims": [
+    {"pattern": "(?i)re-?rank\\w*\\s+(improved|improves|boosted|boosts|increased)", "why": "Committed n=20 run showed re-ranking at 30% vs 40% top-3; no valid evidence of improvement."},
+    {"pattern": "(?i)C\\+\\+\\s+(inference\\s+)?backend", "why": "Project is Python calling llama-cpp-python bindings; no custom C++ backend."},
+    {"pattern": "(?i)\\bQNN\\b", "why": "No QNN execution-provider path exists in the code."},
+    {"pattern": "21\\.82\\s?MB", "why": "Mixed units; sizes are reported in MB = 1e6 bytes (22.9 MB)."},
+    {"pattern": "(?i)python\\s*3\\.9", "why": "Supported range is Python 3.10-3.12."},
+    {"pattern": "0\\.5339", "why": "Distillation MRR came from the training-test split and the shipped model was the last (worse) epoch."},
+    {"pattern": "0\\.1579|0\\.3572|0\\.1498|0\\.3328|0\\.3336|0\\.1463|0\\.3071|94\\.9\\s?%|96\\.8\\s?%", "why": "MedQA numbers from the leaky / unbacked pre-fix pipeline."},
+    {"pattern": "(?i)\\b289(\\.0+)?\\s?ms\\b|\\b3\\.13\\s?ms\\b", "why": "Single cold-start timing on an 8-document corpus with a mis-pooled teacher."},
+    {"pattern": "(?i)msmarco[-_ ]passage/nano", "why": "Not a valid ir_datasets id; training used NFCorpus."}
+  ]
+}
