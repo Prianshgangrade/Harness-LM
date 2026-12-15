@@ -1,0 +1,277 @@
+{
+  "project": "HARNESS-LM",
+  "version": "0.3.0-edge",
+  "target_constraints": {
+    "air_gapped": true,
+    "max_ram_mb": 4096,
+    "max_vram_mb": 4096,
+    "warm_retrieval_ms": 25.0,
+    "cold_start_budget_ms": 15000.0
+  },
+  "features": [
+    {
+      "id": "F01",
+      "module": "offline-asset-manager",
+      "description": "Implement Pydantic v2 EdgeConfig loader for config/edge_config.yaml anchored to project root and enforce HF_HUB_OFFLINE, TRANSFORMERS_OFFLINE, HF_DATASETS_OFFLINE, and HF_HUB_DISABLE_TELEMETRY before ML imports.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_offline_asset_manager.py -k \"test_f01\" -v",
+      "acceptance_criteria": [
+        "All paths resolve relative to repo root regardless of caller CWD.",
+        "Invalid or extra YAML fields fail validation with structured EdgeError(VALIDATION_ERROR).",
+        "Offline env vars are verified active immediately after config initialization."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F02",
+      "module": "offline-asset-manager",
+      "description": "Implement cryptographic SHA-256 + byte-size verification against models/manifest.json returning AssetManifestReport and failing closed on missing or corrupted files.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_offline_asset_manager.py -k \"test_f02\" -v",
+      "acceptance_criteria": [
+        "All required INT8 ONNX, tokenizer, GGUF, and corpus files validate SHA-256 and exact byte count.",
+        "Missing file emits EdgeError(ASSET_MISSING); tampered file emits EdgeError(ASSET_CHECKSUM_MISMATCH).",
+        "Manifest verification completes in <= 2500 ms on cold start."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F03",
+      "module": "offline-asset-manager",
+      "description": "Implement HardwareProbe detecting CPU cores, psutil RAM, CUDA availability, and live free VRAM to select standard_4gb vs compact_edge vs cpu_only profiles cleanly.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_offline_asset_manager.py -k \"test_f03\" -v",
+      "acceptance_criteria": [
+        "Selects CPU-only offload (n_gpu_layers=0) when CUDA is absent or free VRAM sits below vram_reserve_mb.",
+        "Selects TinyLlama 1.1B compact_edge profile automatically when available RAM < 4096 MB.",
+        "Never throws if PyTorch CUDA is absent or disabled."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F04",
+      "module": "offline-asset-manager",
+      "description": "Create one-time bundle preparation CLI (scripts/prepare_offline_bundle.py) organizing retrievers, GGUF LLMs, optional local cross-encoder, and FAISS indexes into models/ & indexes/ and writing models/manifest.json.",
+      "test_cmd": ".venv\\Scripts\\python.exe scripts\\prepare_offline_bundle.py --check-only",
+      "acceptance_criteria": [
+        "Produces valid models/manifest.json with 64-char SHA-256 hashes.",
+        "Excludes FP32 ONNX (86.2 MB) and PyTorch .safetensors (86.7 MB) from minimal runtime bundle output.",
+        "--check-only succeeds offline with exit code 0 once bundle is prepared."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F05",
+      "module": "hybrid-retriever",
+      "description": "Refactor ONNX encoder wrapper to load tokenizers.Tokenizer.from_file() directly with explicit ort.SessionOptions (thread limits, ORT_ENABLE_ALL, CPUExecutionProvider), batch_size <= 32, _TOKENIZER_LOCK, and .close() cleanup without importing torch or transformers.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_hybrid_retriever.py -k \"test_f05\" -v",
+      "acceptance_criteria": [
+        "'torch' and 'transformers' remain absent from sys.modules during pure ONNX encoding.",
+        "Single-query encoding latency <= 15 ms warm on CPU.",
+        "Concurrent 4-thread encoding passes cleanly without tokenizer Rust borrow panics."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F06",
+      "module": "hybrid-retriever",
+      "description": "Relocate persisted vector stores to configurable indexes/<corpus>_<variant>_<index_type>/ keyed by ONNX SHA-256 signature + corpus_hash and raise EdgeError(INDEX_CORRUPTED) on invalid cache state.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_hybrid_retriever.py -k \"test_f06\" -v",
+      "acceptance_criteria": [
+        "Reloading cached MedQA 1,272-vector index skips re-encoding and completes in <= 200 ms.",
+        "Stale ONNX checksum or corrupted index.faiss raises EdgeError(INDEX_CORRUPTED) deterministically.",
+        "Automatic BM25 index rebuild matches fresh build rankings identically."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F07",
+      "module": "hybrid-retriever",
+      "description": "Implement HybridRetriever returning typed RetrieveResponse (RetrievedPassage, ConfidenceAssessment, RetrievalTimings) across hybrid (RRF k=60, lexical_weight=0.35), semantic, and bm25 modes.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_hybrid_retriever.py -k \"test_f07\" -v",
+      "acceptance_criteria": [
+        "Output validates strictly against Pydantic RetrieveResponse schema.",
+        "MedQA INT8 ONNX maintains >= 0.145 MRR@10 on data/medqa_raw/test.jsonl (1,273 queries).",
+        "Warm end-to-end hybrid retrieval latency <= 25 ms on cached index."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F08",
+      "module": "hybrid-retriever",
+      "description": "Gate optional Stage-2 Cross-Encoder strictly to local models/cross_encoder/ path with local_files_only=True, lazy initialization only when use_reranker=True, RERANKER_LOCK, and .close() cleanup.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_hybrid_retriever.py -k \"test_f08\" -v",
+      "acceptance_criteria": [
+        "Does not load Cross-Encoder RAM (~350 MB) when use_reranker=False.",
+        "Never attempts Hub network requests under offline_guard when local_dir is missing or present.",
+        "Raises structured EdgeError(ASSET_MISSING) if enabled without local weights."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F09",
+      "module": "hybrid-retriever",
+      "description": "Add structured MedQA passage formatting/chunking option aligning UI/API MedQA indexing with compact answer-focused clinical knowledge entries under token budget.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_hybrid_retriever.py -k \"test_f09\" -v",
+      "acceptance_criteria": [
+        "Formatted MedQA snippets stay <= 120 tokens average per passage while preserving Clinical Answer fidelity.",
+        "Reduces top-3 prompt size from ~628 tokens to <= 380 tokens without hurting clinical keyword recall."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F10",
+      "module": "edge-llm-engine",
+      "description": "Implement EdgeLLMEngine wrapping llama_cpp.Llama configured strictly from EdgeConfig + HardwareProfile (budgeted n_ctx, n_threads, conditional n_gpu_layers, use_mmap=True) supporting Phi-2 and TinyLlama.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_edge_llm_engine.py -k \"test_f10\" -v",
+      "acceptance_criteria": [
+        "Standard Phi-2 profile allocates <= 1024 n_ctx KV cache by default within 4096 MB RSS ceiling.",
+        "Compact TinyLlama profile stays <= 1600 MB process RSS during inference.",
+        "Respects VRAM reserve ceiling before offloading any layers to GPU."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F11",
+      "module": "edge-llm-engine",
+      "description": "Implement exact token counting (count_tokens) and pre-flight n_ctx overflow guard raising EdgeError(CONTEXT_OVERFLOW) cleanly before ggml evaluation.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_edge_llm_engine.py -k \"test_f11\" -v",
+      "acceptance_criteria": [
+        "count_tokens() matches llama.tokenize() count exactly.",
+        "Prompts exceeding (n_ctx - max_tokens) raise EdgeError(CONTEXT_OVERFLOW) in < 5 ms without calling ggml decode."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F12",
+      "module": "edge-llm-engine",
+      "description": "Implement mutex-serialized generate() and streaming stream_generate() yielding LLMStreamDelta + LLMTimings with llm.reset() inside _llm_lock and safe stop sequences.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_edge_llm_engine.py -k \"test_f12\" -v",
+      "acceptance_criteria": [
+        "Concurrent multi-thread generate() calls execute serially with zero ggml.dll GGML_ASSERT / 0xc0000005 faults.",
+        "Non-empty generation output across 10 consecutive prompts using 'Output:' prompt suffix.",
+        "Streaming yields incremental deltas and reports prompt_eval_ms, generation_ms, and tokens_per_sec."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F13",
+      "module": "edge-llm-engine",
+      "description": "Implement explicit close() and context-manager teardown calling Llama.close(), releasing references, and avoiding llama_cpp._internals.free_model shutdown TypeError.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_edge_llm_engine.py -k \"test_f13\" -v",
+      "acceptance_criteria": [
+        "Subprocess load + generate + close exits with code 0 and zero stderr traceback on interpreter shutdown.",
+        "RSS drops cleanly after engine.close() + gc.collect()."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F14",
+      "module": "rag-orchestrator",
+      "description": "Implement deterministic low-confidence abstention gate in RagOrchestrator bypassing LLM invocation when max semantic score and BM25 overlap fail threshold.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests\\test_rag_orchestrator.py -k \"test_f14\" -v",
+      "acceptance_criteria": [
+        "Out-of-domain queries return RagQueryResponse(abstained=True, citations=[...]) with llm_generation_ms == 0.0.",
+        "Abstention response time <= 35 ms."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F15",
+      "module": "rag-orchestrator",
+      "description": "Implement token-budgeted context packing fitting retrieved chunks inside (n_ctx - reserved_output_tokens - template_overhead) deterministically.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests\\test_rag_orchestrator.py -k \"test_f15\" -v",
+      "acceptance_criteria": [
+        "Packed prompt token count never exceeds configured max_context_tokens even when passages exceed 1,000 characters.",
+        "Drops lowest-ranked chunks rather than truncating mid-citation unpredictably."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F16",
+      "module": "rag-orchestrator",
+      "description": "Emit grounded prompts with inline [ref_index] source instructions and typed Citation objects + LatencyBreakdown in RagQueryResponse.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests\\test_rag_orchestrator.py -k \"test_f16\" -v",
+      "acceptance_criteria": [
+        "Every RagQueryResponse validates via Pydantic v2 with populated Citation entries linking doc_id, semantic_score, and bm25_score.",
+        "LatencyBreakdown contains non-negative retrieval_ms, prompt_pack_ms, llm_generation_ms, and total_ms."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F17",
+      "module": "rag-orchestrator",
+      "description": "Refactor rag_pipeline.py CLI to run RagOrchestrator under offline guards with structured CLI output, clean engine teardown, and zero Hub network attempts.",
+      "test_cmd": ".venv\\Scripts\\python.exe harness\\verify_offline.py",
+      "acceptance_criteria": [
+        "Runs end-to-end under offline_guard on 5 deterministic queries including 1 out-of-domain abstention test.",
+        "Peak RSS <= 4096 MB and exit code 0 with zero shutdown tracebacks."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F18",
+      "module": "local-api",
+      "description": "Add FastAPI local service (src/harness_lm/api.py) bound strictly to 127.0.0.1:8000 with lifespan asset warmup, cold_start_ms recording, clean shutdown, and EdgeError HTTP exception mapping.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests\\test_local_api.py -k \"test_f18\" -v",
+      "acceptance_criteria": [
+        "Binds only to loopback 127.0.0.1 by default (never 0.0.0.0 without explicit flag).",
+        "Asset/budget errors return JSON EdgeError payloads with deterministic HTTP 400/422/503 status codes.",
+        "Lifespan close cleanly releases ONNX and Llama handles."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F19",
+      "module": "local-api",
+      "description": "Implement GET /health and GET /metrics endpoints reporting asset verification state, loaded corpora counts, cold_start_ms, warm p50/p95 latencies, RSS MB, and free VRAM MB.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests\\test_local_api.py -k \"test_f19\" -v",
+      "acceptance_criteria": [
+        "GET /health validates against HealthResponse schema and returns HTTP 200 in <= 50 ms.",
+        "GET /metrics validates against MetricsResponse and accurately reflects request/abstention counts and warm latency percentiles."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F20",
+      "module": "local-api",
+      "description": "Implement POST /retrieve and POST /query (supporting both JSON and SSE token streaming) verified offline through FastAPI TestClient.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests\\test_local_api.py -k \"test_f20\" -v",
+      "acceptance_criteria": [
+        "POST /retrieve responds in <= 35 ms warm on cached index with RetrieveResponse.",
+        "POST /query handles stream=false JSON and stream=true SSE delta events + final citations cleanly."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F21",
+      "module": "edge-dashboard",
+      "description": "Lock .streamlit/config.toml (gatherUsageStats = false, fileWatcherType = 'none') and eliminate external Google Fonts CDN @import from app.py CSS.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests\\test_dashboard.py -k \"test_f21\" -v",
+      "acceptance_criteria": [
+        "Zero external URLs or telemetry pings triggered during UI script load or browser CSS parse.",
+        ".streamlit/config.toml disables both watcher and usage telemetry."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F22",
+      "module": "edge-dashboard",
+      "description": "Decouple app.py UI from in-process PyTorch/Llama/ONNX singletons by consuming local-api (127.0.0.1:8000) HTTP/SSE endpoints cleanly.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests\\test_dashboard.py -k \"test_f22\" -v",
+      "acceptance_criteria": [
+        "app.py imports zero torch/transformers/llama_cpp modules directly, removing the Windows arrow.dll conflict permanently.",
+        "Dashboard RSS stays <= 450 MB independently of the inference backend."
+      ],
+      "passes": true
+    },
+    {
+      "id": "F23",
+      "module": "edge-dashboard",
+      "description": "Update dashboard live view and metrics tab to display streaming grounded answers, inline citations, abstention alerts, cold/warm stage latency breakdowns, and live /health + /metrics telemetry.",
+      "test_cmd": ".venv\\Scripts\\pytest.exe tests\\test_dashboard.py -k \"test_f23\" -v",
+      "acceptance_criteria": [
+        "Streamlit AppTest switching Demo -> MedQA renders citations, metrics dataframe, and /metrics gauges with 0 exceptions.",
+        "Graceful ConnectionError banner shown when local-api is offline without crashing Streamlit."
+      ],
+      "passes": true
+    }
+  ]
+}

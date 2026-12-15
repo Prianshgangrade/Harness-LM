@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+
+# Guard fast Rust tokenizers against concurrent Streamlit ScriptRunner thread panics.
+_TOKENIZER_LOCK = threading.Lock()
 
 
 def resolve_default_student_paths() -> Tuple[str, str]:
@@ -40,26 +44,27 @@ def encode_onnx_texts(
 
     for start in range(0, len(text_list), batch_size):
         batch = text_list[start : start + batch_size]
-        if is_rust_tokenizer:
-            tokenizer.enable_padding(pad_id=0, pad_token="[PAD]")
-            tokenizer.enable_truncation(max_length=max_length)
-            encoded = tokenizer.encode_batch(batch)
-            inputs = {
-                "input_ids": np.array([item.ids for item in encoded], dtype=np.int64),
-                "attention_mask": np.array([item.attention_mask for item in encoded], dtype=np.int64),
-            }
-        else:
-            encoded = tokenizer(
-                batch,
-                padding=True,
-                truncation=True,
-                max_length=max_length,
-                return_tensors="np",
-            )
-            inputs = {
-                "input_ids": encoded["input_ids"].astype(np.int64, copy=False),
-                "attention_mask": encoded["attention_mask"].astype(np.int64, copy=False),
-            }
+        with _TOKENIZER_LOCK:
+            if is_rust_tokenizer:
+                tokenizer.enable_padding(pad_id=0, pad_token="[PAD]")
+                tokenizer.enable_truncation(max_length=max_length)
+                encoded = tokenizer.encode_batch(batch)
+                inputs = {
+                    "input_ids": np.array([item.ids for item in encoded], dtype=np.int64),
+                    "attention_mask": np.array([item.attention_mask for item in encoded], dtype=np.int64),
+                }
+            else:
+                encoded = tokenizer(
+                    batch,
+                    padding=True,
+                    truncation=True,
+                    max_length=max_length,
+                    return_tensors="np",
+                )
+                inputs = {
+                    "input_ids": encoded["input_ids"].astype(np.int64, copy=False),
+                    "attention_mask": encoded["attention_mask"].astype(np.int64, copy=False),
+                }
 
         outputs = session.run(["embeddings"], inputs)
         embeddings_list.append(outputs[0])

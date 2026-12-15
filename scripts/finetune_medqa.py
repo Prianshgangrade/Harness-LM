@@ -7,8 +7,9 @@ import gc
 import json
 import os
 import random
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Tuple
 
 try:
     import psutil
@@ -23,8 +24,8 @@ import torch
 if not hasattr(torch, "float8_e8m0fnu"):
     torch.float8_e8m0fnu = getattr(torch, "float8_e4m3fn", torch.float16)
 
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 from transformers import AutoModel, AutoTokenizer, get_cosine_schedule_with_warmup
@@ -262,10 +263,18 @@ def evaluate_mrr(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Fine-tune HARNESS-LM MiniLM Retriever on MedQA")
     parser.add_argument("--base-model", default="outputs/harness_lm/student_hf", help="Base student HF checkpoint")
+    parser.add_argument("--train-file", default="data/medqa_retriever_train.jsonl", help="Contrastive train JSONL path")
+    parser.add_argument("--val-file", default="data/medqa_retriever_val.jsonl", help="Contrastive val JSONL path")
+    parser.add_argument("--checkpoint-dir", default="models/medqa_retriever_checkpoints/best", help="Output HF checkpoint dir")
+    parser.add_argument("--onnx-out", default="outputs/medqa_student.onnx", help="Output FP32 ONNX path")
+    parser.add_argument("--quant-out", default="outputs/medqa_student_quantized.onnx", help="Output INT8 ONNX path")
+    parser.add_argument("--hf-out", default="outputs/medqa_student_hf", help="Output HF save dir")
+    parser.add_argument("--metrics-out", default="outputs/medqa_training_metrics.json", help="Output metrics JSON path")
     parser.add_argument("--teacher-model", default="BAAI/bge-large-en-v1.5", help="Teacher model for Margin-MSE distillation")
     parser.add_argument("--use-teacher-margins", action="store_true", help="Enable offline BGE-Large Margin-MSE distillation")
     parser.add_argument("--gradient-checkpointing", action="store_true", help="Enable gradient checkpointing for <2GB GPUs")
     parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--max-steps", type=int, default=None, help="Optional optimizer step cap")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--grad-accum", type=int, default=2)
     parser.add_argument("--lr", type=float, default=3e-5)
@@ -283,8 +292,8 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
-    raw_train_examples = [json.loads(line) for line in open("data/medqa_retriever_train.jsonl", "r", encoding="utf-8") if line.strip()]
-    val_dataset = MedQARetrieverDataset("data/medqa_retriever_val.jsonl")
+    raw_train_examples = [json.loads(line) for line in open(args.train_file, "r", encoding="utf-8") if line.strip()]
+    val_dataset = MedQARetrieverDataset(args.val_file)
 
     t_pos_sims, t_neg_sims = (None, None)
     if args.use_teacher_margins:
@@ -295,7 +304,7 @@ def main() -> None:
             max_length=args.max_length,
         )
 
-    train_dataset = MedQARetrieverDataset("data/medqa_retriever_train.jsonl", t_pos_sims, t_neg_sims)
+    train_dataset = MedQARetrieverDataset(args.train_file, t_pos_sims, t_neg_sims)
     print(f"Loaded {len(train_dataset)} training examples and {len(val_dataset)} validation examples.")
 
     print(f"Loading base student model and tokenizer from {args.base_model}...")
@@ -319,6 +328,8 @@ def main() -> None:
     )
 
     total_optimizer_steps = max(1, (len(train_loader) // args.grad_accum) * args.epochs)
+    if args.max_steps is not None:
+        total_optimizer_steps = min(total_optimizer_steps, args.max_steps)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
     scheduler = get_cosine_schedule_with_warmup(
         optimizer,
@@ -337,7 +348,7 @@ def main() -> None:
     plot_ram_usage: List[float] = []
     plot_vram_usage: List[float] = []
 
-    checkpoint_dir = Path("models/medqa_retriever_checkpoints/best")
+    checkpoint_dir = Path(args.checkpoint_dir)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     best_mrr = base_mrr
     # Save initial baseline so checkpoint always exists even if step 0 was best
@@ -433,6 +444,12 @@ def main() -> None:
                         print(f"--> Saved new best checkpoint to {checkpoint_dir}")
                     model.train()
 
+                if args.max_steps is not None and global_step >= args.max_steps:
+                    break
+
+        if args.max_steps is not None and global_step >= args.max_steps:
+            break
+
         # End-of-epoch validation
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -460,9 +477,12 @@ def main() -> None:
 
     outputs_dir = Path("outputs")
     outputs_dir.mkdir(exist_ok=True)
-    onnx_path = outputs_dir / "medqa_student.onnx"
-    quant_path = outputs_dir / "medqa_student_quantized.onnx"
-    save_dir = outputs_dir / "medqa_student_hf"
+    onnx_path = Path(args.onnx_out)
+    quant_path = Path(args.quant_out)
+    save_dir = Path(args.hf_out)
+    onnx_path.parent.mkdir(parents=True, exist_ok=True)
+    quant_path.parent.mkdir(parents=True, exist_ok=True)
+    save_dir.parent.mkdir(parents=True, exist_ok=True)
 
     print("\nExporting best MedQA student to ONNX + INT8...")
     export_and_quantize_encoder(
@@ -538,7 +558,8 @@ def main() -> None:
         "test_mrr_at_10": float(test_mrr),
         "test_recall_at_10": float(test_recall),
     }
-    metrics_path = outputs_dir / "medqa_training_metrics.json"
+    metrics_path = Path(args.metrics_out)
+    metrics_path.parent.mkdir(parents=True, exist_ok=True)
     with metrics_path.open("w", encoding="utf-8") as handle:
         json.dump(metrics_report, handle, indent=2)
     print(f"Saved metrics report to {metrics_path}")

@@ -1,4 +1,6 @@
 [server]
-# Prevent Streamlit's LocalSourcesWatcher from probing lazy transformers submodules
-# (which triggers unrelated vision imports requiring torchvision).
+# Prevent Streamlit's LocalSourcesWatcher from probing lazy submodules
 fileWatcherType = "none"
+
+[browser]
+gatherUsageStats = false

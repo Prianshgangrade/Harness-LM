@@ -1,0 +1,77 @@
+version: 1
+offline:
+  enforce_env: true
+  hf_hub_offline: true
+  transformers_offline: true
+  hf_datasets_offline: true
+  disable_telemetry: true
+  verify_sha256_on_startup: true
+  manifest_path: "models/manifest.json"
+
+hardware:
+  profile: "auto"
+  max_ram_mb: 4096
+  max_vram_mb: 4096
+  vram_reserve_mb: 512
+  cpu_threads_cap: 6
+
+retriever:
+  default_variant: "medqa_ft_int8"
+  variants:
+    medqa_ft_int8:
+      onnx_path: "models/retrievers/medqa_minilm_int8/model_quantized.onnx"
+      tokenizer_json: "models/retrievers/medqa_minilm_int8/tokenizer.json"
+    distilled_int8:
+      onnx_path: "models/retrievers/distilled_minilm_int8/model_quantized.onnx"
+      tokenizer_json: "models/retrievers/distilled_minilm_int8/tokenizer.json"
+    med_rationale_int8:
+      onnx_path: "models/retrievers/med_rationale_int8/model_quantized.onnx"
+      tokenizer_json: "models/retrievers/med_rationale_int8/tokenizer.json"
+  max_length: 256
+  batch_size: 32
+  onnx_providers: ["CPUExecutionProvider"]
+  index_root: "indexes"
+  default_index_type: "hnsw"
+  default_mode: "hybrid"
+  rrf_k: 60
+  semantic_weight: 1.0
+  lexical_weight: 0.35
+  min_semantic_confidence: 0.40
+  reranker:
+    enabled_by_default: false
+    local_dir: "models/cross_encoder/ms-marco-MiniLM-L-6-v2"
+    device: "cpu"
+
+llm:
+  default_model: "qwen25_15b_med_q4"
+  fallback_compact_model: "tinyllama_q4"
+  models:
+    qwen25_15b_med_q4:
+      gguf_path: "models/llms/qwen2.5-1.5b-med-qlora.Q4_K_M.gguf"
+      n_ctx: 1024
+      n_batch: 512
+      max_gpu_layers: 0
+      use_mmap: true
+      reserved_output_tokens: 220
+      prompt_format: "chatml"
+    phi2_q4:
+      gguf_path: "models/llms/phi-2.Q4_K_M.gguf"
+      n_ctx: 1024
+      n_batch: 512
+      max_gpu_layers: 0
+      use_mmap: true
+      reserved_output_tokens: 192
+      prompt_format: "instruct"
+    tinyllama_q4:
+      gguf_path: "models/llms/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf"
+      n_ctx: 1024
+      n_batch: 256
+      max_gpu_layers: 0
+      use_mmap: true
+      reserved_output_tokens: 192
+      prompt_format: "instruct"
+
+api:
+  host: "127.0.0.1"
+  port: 8000
+  request_timeout_sec: 120

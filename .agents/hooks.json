@@ -1,0 +1,16 @@
+{
+  "offline-edge-python-guard": {
+    "PostToolUse": [
+      {
+        "matcher": "write_to_file|replace_file_content|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "..\\.venv\\Scripts\\python.exe -c \"import ast,json,pathlib,py_compile,shutil,subprocess,sys; payload=json.load(sys.stdin); args=(payload.get('toolCall') or {}).get('args') or {}; raw=args.get('Path') or args.get('TargetFile') or args.get('path') or args.get('file_path') or ''; p=pathlib.Path(raw) if raw else None; p=(pathlib.Path(payload.get('cwd') or '.')/p) if (p and not p.is_absolute()) else p; p_str=p.as_posix() if p else ''; is_py=bool(p and p.suffix=='.py' and p.exists()); exempt=any(s in p_str for s in ('scripts/download_','scripts/distill.py','scripts/finetune_medqa.py','harness/offline_guard.py','/tests/')); errors=[]; py_compile.compile(str(p),doraise=True) if is_py else None; ruff_bin=shutil.which('ruff'); ruff_res=subprocess.run([ruff_bin,'check','--quiet',str(p)],capture_output=True,text=True) if (is_py and ruff_bin) else None; errors.append((ruff_res.stdout or ruff_res.stderr).strip()) if (ruff_res and ruff_res.returncode!=0) else None; txt=p.read_text(encoding='utf-8') if (is_py and not exempt) else ''; tree=ast.parse(txt,filename=str(p)) if txt else None; bad=[(n.func.attr if isinstance(n.func,ast.Attribute) else getattr(n.func,'id','call'))+' line '+str(n.lineno) for n in (ast.walk(tree) if tree else []) if isinstance(n,ast.Call) and ((isinstance(n.func,ast.Attribute) and n.func.attr=='from_pretrained') or (isinstance(n.func,ast.Name) and n.func.id=='CrossEncoder')) and not any(kw.arg=='local_files_only' and isinstance(kw.value,ast.Constant) and kw.value.value is True for kw in n.keywords)]; errors.append('Unguarded HF load without local_files_only=True: '+', '.join(bad)) if bad else None; errors.append('External Google Fonts CDN URL forbidden') if (is_py and not exempt and 'fonts.googleapis.com' in txt) else None; (sys.stderr.write(chr(10).join(errors)+chr(10)), sys.exit(1)) if errors else print('{}')\"",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

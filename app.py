@@ -1,569 +1,401 @@
-"""HARNESS-LM interactive RAG comparison and profiling dashboard."""
+"""HARNESS-LM strictly offline Streamlit dashboard backed exclusively by local-api."""
 
 from __future__ import annotations
 
 import json
 import os
-import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
-import numpy as np
-import torch
-
-# PyTorch Compatibility Layer (MUST be run before importing transformers/sentence_transformers)
-if not hasattr(torch, "float8_e8m0fnu"):
-    torch.float8_e8m0fnu = getattr(torch, "float8_e4m3fn", torch.float16)
-
-import onnxruntime as ort
+import httpx
 import streamlit as st
-from llama_cpp import Llama
-from sentence_transformers import CrossEncoder
-from transformers import AutoModel, AutoTokenizer
 
-try:
-    import psutil
-except ImportError:
-    psutil = None
-
-from harness_lm.onnx_utils import encode_onnx_texts
-from harness_lm.pipeline import DEMO_DOCUMENTS, load_medqa_passages
-from harness_lm.vector_store import (
-    FaissVectorStore,
-    IndexType,
+from harness_lm.contracts import (
+    EdgeRuntimeError,
+    HealthResponse,
+    MetricsResponse,
+    RagQueryRequest,
+    RagQueryResponse,
     RetrievalMode,
-    assess_retrieval_confidence,
-    build_model_signature,
+    RetrieveRequest,
+    RetrieveResponse,
+)
+from harness_lm.dashboard_client import (
+    DEFAULT_LOCAL_API_URL,
+    LocalApiClient,
+    format_profiler_history_row,
 )
 
+for _env_key, _env_val in (
+    ("HF_HUB_OFFLINE", "1"),
+    ("TRANSFORMERS_OFFLINE", "1"),
+    ("HF_DATASETS_OFFLINE", "1"),
+    ("HF_HUB_DISABLE_TELEMETRY", "1"),
+    ("STREAMLIT_BROWSER_GATHER_USAGE_STATS", "false"),
+):
+    os.environ[_env_key] = _env_val
+
 st.set_page_config(
-    page_title="HARNESS-LM RAG Dashboard",
+    page_title="HARNESS-LM Offline Edge Dashboard",
     page_icon="⚡",
     layout="wide",
 )
 
+# Strictly local system fonts only (zero Google Fonts / external CSS URLs).
 st.markdown(
     """
 <style>
-    @import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600;700&display=swap');
-
     html, body, [class*="css"] {
-        font-family: 'Outfit', sans-serif;
+        font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Ubuntu, sans-serif;
     }
-
-    .main {
-        background-color: #0E1117;
+    code, pre {
+        font-family: 'Cascadia Code', 'Consolas', 'Courier New', monospace;
     }
-
-    .title-text {
-        font-size: 2.6rem;
-        font-weight: 700;
-        background: linear-gradient(90deg, #FF4B4B, #FF8E53);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        margin-bottom: 0.4rem;
-    }
-
-    .subtitle-text {
-        font-size: 1.05rem;
-        color: #8A92A6;
-        margin-bottom: 1.5rem;
-    }
-
-    .card {
-        background: rgba(255, 255, 255, 0.03);
-        border: 1px solid rgba(255, 255, 255, 0.06);
-        border-radius: 12px;
-        padding: 1.25rem;
-        box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.2);
+    .edge-banner {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+        align-items: center;
+        padding: 0.75rem 1rem;
+        border-radius: 10px;
+        border: 1px solid rgba(16, 185, 129, 0.35);
+        background: rgba(16, 185, 129, 0.08);
         margin-bottom: 1rem;
     }
-
-    .latency-badge {
-        font-size: 0.9rem;
+    .edge-pill {
+        font-size: 0.84rem;
         font-weight: 600;
-        color: #10B981;
-        background: rgba(16, 185, 129, 0.12);
-        padding: 0.25rem 0.65rem;
+        padding: 0.22rem 0.6rem;
         border-radius: 6px;
-        display: inline-block;
-        margin-bottom: 0.8rem;
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.12);
     }
-
-    .latency-badge-slow {
-        color: #EF4444;
-        background: rgba(239, 68, 68, 0.12);
+    .edge-pill-ok {
+        color: #10B981;
+        border-color: rgba(16, 185, 129, 0.45);
+        background: rgba(16, 185, 129, 0.14);
     }
-
-    .result-item {
-        border-left: 3px solid #FF4B4B;
-        padding-left: 10px;
-        margin-bottom: 12px;
-        font-size: 0.92rem;
-    }
-
-    .score-text {
-        font-size: 0.78rem;
-        color: #8A92A6;
+    .citation-card {
+        background: rgba(255, 255, 255, 0.03);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 8px;
+        padding: 0.65rem 0.85rem;
+        margin-bottom: 0.45rem;
+        font-size: 0.88rem;
     }
 </style>
 """,
     unsafe_allow_html=True,
 )
 
+_PRESET_QUERIES: dict[str, list[str]] = {
+    "demo": [
+        "How do ONNX quantization and edge inference work?",
+        "How does RRF combine dense FAISS and sparse BM25 scores?",
+        "What is the orbital eccentricity of Neptune's moon Triton in radians?",
+    ],
+    "med_knowledge": [
+        (
+            "A study is designed to evaluate the feasibility of acupuncture in children with chronic headaches. "
+            "Sixty children with chronic headaches are recruited for the study. In addition to their usual therapy, "
+            "all children are treated with acupuncture three times a week for 2 months. Which of the following "
+            "best describes this study design? (A) Case-control (B) Case series (C) Crossover (D) Cross-sectional "
+            "(E) Historical cohort (F) Randomized clinical trial"
+        ),
+        "What are the symptoms and management of excess serotonin?",
+        "What is the orbital eccentricity of Neptune's moon Triton in radians?",
+    ],
+    "medqa_val": [
+        "What are the symptoms and management of excess serotonin?",
+        "What is the first-line pharmacotherapy for acute ischemic stroke?",
+        "What is the orbital eccentricity of Neptune's moon Triton in radians?",
+    ],
+}
 
-def _discover_student_variants() -> Dict[str, Dict[str, str]]:
-    variants: Dict[str, Dict[str, str]] = {}
-    if Path("outputs/medqa_student_quantized.onnx").exists() and Path("outputs/medqa_student_hf").exists():
-        variants["MedQA Fine-Tuned Student (INT8 ONNX)"] = {
-            "key": "medqa_ft",
-            "onnx_path": "outputs/medqa_student_quantized.onnx",
-            "hf_dir": "outputs/medqa_student_hf",
-        }
-    if Path("outputs/harness_lm/student_onnx/student_encoder_quantized.onnx").exists() and Path(
-        "outputs/harness_lm/student_hf"
-    ).exists():
-        variants["Distilled Student (INT8 ONNX)"] = {
-            "key": "distilled",
-            "onnx_path": "outputs/harness_lm/student_onnx/student_encoder_quantized.onnx",
-            "hf_dir": "outputs/harness_lm/student_hf",
-        }
-    return variants
-
-
-@st.cache_resource
-def load_teacher_model() -> Tuple[Any, Any]:
-    tok = AutoTokenizer.from_pretrained("BAAI/bge-large-en-v1.5")
-    model = AutoModel.from_pretrained("BAAI/bge-large-en-v1.5").eval()
-    return tok, model
-
-
-@st.cache_resource
-def load_student_runtime(onnx_path: str, hf_dir: str) -> Tuple[Any, ort.InferenceSession, str]:
-    tok = AutoTokenizer.from_pretrained(hf_dir)
-    session = ort.InferenceSession(onnx_path)
-    signature = build_model_signature(onnx_path, Path(hf_dir) / "tokenizer.json")
-    return tok, session, signature
+_MODE_LABELS: dict[str, RetrievalMode] = {
+    "Hybrid RRF": "hybrid",
+    "Dense INT8": "semantic",
+    "BM25": "bm25",
+}
 
 
-@st.cache_resource
-def load_reranker_and_llm() -> Tuple[CrossEncoder, Llama]:
-    model_path = Path("models/phi-2.Q4_K_M.gguf")
-    if not model_path.exists():
-        raise FileNotFoundError(
-            f"Phi-2 GGUF model not found at '{model_path}'. "
-            "Run `python scripts/download_model.py` first to download it (~1.79 GB)."
-        )
-    cross_encoder = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2", device="cpu")
-    llm = Llama(
-        model_path=str(model_path),
-        n_ctx=2048,
-        n_threads=6,
-        temperature=0.7,
-    )
-    return cross_encoder, llm
-
-
-def encode_teacher_texts(texts: List[str], tokenizer: Any, model: Any, batch_size: int = 16) -> np.ndarray:
-    """Encode texts with BGE-Large (using CUDA FP16 in small batches for large corpora if available)."""
-    device = torch.device("cuda" if torch.cuda.is_available() and len(texts) > 32 else "cpu")
-    model_ref = model.half().to(device) if device.type == "cuda" else model
-    embeddings_list: List[np.ndarray] = []
-    with torch.no_grad():
-        for start in range(0, len(texts), batch_size):
-            batch = texts[start : start + batch_size]
-            encoded = tokenizer(batch, padding=True, truncation=True, max_length=256, return_tensors="pt").to(device)
-            outputs = model_ref(**encoded)
-            mask = encoded["attention_mask"].unsqueeze(-1).type_as(outputs.last_hidden_state)
-            pooled = (outputs.last_hidden_state * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1.0)
-            normed = torch.nn.functional.normalize(pooled.float(), p=2, dim=1)
-            embeddings_list.append(normed.cpu().numpy())
-    if device.type == "cuda":
-        model.to("cpu").float()
-        torch.cuda.empty_cache()
-    return np.concatenate(embeddings_list, axis=0).astype(np.float32, copy=False)
-
-
-@st.cache_resource
-def get_student_vector_store(
-    corpus_key: str,
-    documents: Tuple[str, ...],
-    variant_key: str,
-    onnx_path: str,
-    hf_dir: str,
-    index_type: IndexType,
-    rebuild_nonce: int,
-) -> Tuple[FaissVectorStore, bool, Optional[str], float]:
-    tok, session, signature = load_student_runtime(onnx_path, hf_dir)
-    index_dir: Optional[str] = None
-    if corpus_key != "custom":
-        index_dir = f"outputs/harness_lm/faiss_index_{corpus_key}_{variant_key}"
-
-    t0 = time.perf_counter()
-    store, loaded_from_cache = FaissVectorStore.load_or_build(
-        documents=list(documents),
-        encode_fn=lambda docs: encode_onnx_texts(docs, tok, session, max_length=256, batch_size=64),
-        index_dir=index_dir,
-        index_type=index_type,
-        model_signature=signature,
-        force_rebuild=(rebuild_nonce > 0),
-    )
-    elapsed_ms = (time.perf_counter() - t0) * 1000
-    return store, loaded_from_cache, index_dir, elapsed_ms
-
-
-@st.cache_resource
-def get_teacher_vector_store(
-    corpus_key: str,
-    documents: Tuple[str, ...],
-    index_type: IndexType,
-    rebuild_nonce: int,
-) -> Tuple[FaissVectorStore, bool, Optional[str], float]:
-    teacher_tok, teacher_model = load_teacher_model()
-    index_dir: Optional[str] = None
-    if corpus_key != "custom":
-        index_dir = f"outputs/harness_lm/faiss_index_{corpus_key}_teacher"
-
-    t0 = time.perf_counter()
-    store, loaded_from_cache = FaissVectorStore.load_or_build(
-        documents=list(documents),
-        encode_fn=lambda docs: encode_teacher_texts(docs, teacher_tok, teacher_model),
-        index_dir=index_dir,
-        index_type=index_type,
-        model_signature="BAAI/bge-large-en-v1.5",
-        force_rebuild=(rebuild_nonce > 0),
-    )
-    elapsed_ms = (time.perf_counter() - t0) * 1000
-    return store, loaded_from_cache, index_dir, elapsed_ms
-
-
-def _render_retrieval_column(
-    title: str,
-    caption: str,
-    latency_ms: float,
-    slow_badge: bool,
-    results: List[Dict[str, Any]],
-) -> None:
-    st.markdown(title, unsafe_allow_html=True)
-    st.caption(caption)
-    badge_cls = "latency-badge latency-badge-slow" if slow_badge else "latency-badge"
-    st.markdown(f"<div class='{badge_cls}'>Latency: {latency_ms:.2f} ms</div>", unsafe_allow_html=True)
-
-    st.markdown("<div class='card'>", unsafe_allow_html=True)
-    if not results:
-        st.markdown("<div class='score-text'>No matching documents found.</div>", unsafe_allow_html=True)
-    for rank, item in enumerate(results, 1):
-        rerank_str = f" | Rerank: {item['rerank_score']:.3f}" if "rerank_score" in item else ""
-        st.markdown(
-            f"<div class='result-item'>{item['text']}<br>"
-            f"<span class='score-text'>Rank {rank} | Score: {item['score']:.4f} | "
-            f"Cosine: {item['semantic_score']:.4f} | BM25: {item['bm25_score']:.2f}{rerank_str}</span></div>",
-            unsafe_allow_html=True,
-        )
-    st.markdown("</div>", unsafe_allow_html=True)
-
-
-def _load_json_if_exists(path: str) -> Optional[Dict[str, Any]]:
-    file_path = Path(path)
-    if not file_path.exists():
+def _load_json_if_exists(relative_path: str) -> dict[str, Any] | None:
+    target = Path(relative_path)
+    if not target.exists():
         return None
-    with file_path.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
+    try:
+        loaded = json.loads(target.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {"data": loaded}
+    except (OSError, json.JSONDecodeError):
+        return None
 
 
-st.markdown("<div class='title-text'>⚡ HARNESS-LM RAG Comparison & Profiling Dashboard</div>", unsafe_allow_html=True)
-st.markdown(
-    "<div class='subtitle-text'>Offline Edge RAG: INT8 ONNX Encoder + FAISS (HNSW/Flat) + BM25 Hybrid Search (RRF) + Cross-Encoder Re-Ranker + Phi-2 4-bit GGUF</div>",
-    unsafe_allow_html=True,
-)
+def _get_api_client() -> LocalApiClient:
+    api_url = st.session_state.get("api_base_url") or os.environ.get("HARNESS_LM_API_URL", DEFAULT_LOCAL_API_URL)
+    client_override = st.session_state.get("_test_httpx_client")
+    return LocalApiClient(base_url=str(api_url), client_override=client_override)
 
-student_variants = _discover_student_variants()
-if not student_variants:
-    st.error("No quantized ONNX student models found in `outputs/`. Run distillation or fine-tuning first.")
-    st.stop()
+
+def _render_status_bar(health: HealthResponse | None, conn_error: str | None) -> None:
+    st.title("HARNESS-LM — Air-Gapped Edge RAG Console")
+    if health is None:
+        st.error(
+            f"Local backend unavailable at `{os.environ.get('HARNESS_LM_API_URL', DEFAULT_LOCAL_API_URL)}`: "
+            f"{conn_error or 'Connection refused'}. "
+            "Start both services locally with `.\\scripts\\run_offline.ps1` (Windows) or `./scripts/run_offline.sh`."
+        )
+        return
+
+    airgap_label = "AIR-GAPPED: OK" if health.offline_mode else "OFFLINE ENV WARNING"
+    vram_text = (
+        f"{max(0.0, health.total_vram_mb - health.free_vram_mb):.0f} / {health.total_vram_mb:.0f} MB VRAM"
+        if health.total_vram_mb > 0.0
+        else "CPU Mode (0 MB VRAM)"
+    )
+    st.markdown(
+        f"""
+<div class="edge-banner">
+    <span class="edge-pill edge-pill-ok">{airgap_label}</span>
+    <span class="edge-pill">Retriever: {health.loaded_retriever} INT8 ({health.retriever_size_mb:.1f} MB)</span>
+    <span class="edge-pill">LLM: {health.loaded_llm} ({health.llm_quantization})</span>
+    <span class="edge-pill">Device: {health.device_mode}</span>
+    <span class="edge-pill">n_ctx: {health.n_ctx}</span>
+    <span class="edge-pill">RSS RAM: {health.process_rss_mb:.1f} MB</span>
+    <span class="edge-pill">{vram_text}</span>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
+
+
+def _render_citations(response: RagQueryResponse, retrieval: RetrieveResponse | None) -> None:
+    if response.abstained:
+        st.warning(
+            f"Low-Confidence Abstention Triggered — {response.confidence.reason} "
+            f"(max_semantic={response.confidence.max_semantic_score:.3f}, "
+            f"max_bm25={response.confidence.max_bm25_score:.2f})"
+        )
+    if response.citations:
+        st.markdown("**Inline Grounded Source Citations**")
+        for cite in response.citations:
+            st.markdown(
+                f"<div class='citation-card'>"
+                f"<strong>[{cite.ref_index}] doc_id={cite.doc_id}</strong> &nbsp;|&nbsp; "
+                f"semantic={cite.semantic_score:.3f} &nbsp;|&nbsp; bm25={cite.bm25_score:.2f}<br>"
+                f"{cite.snippet}</div>",
+                unsafe_allow_html=True,
+            )
+    elif retrieval is not None and retrieval.results:
+        with st.expander("Inspect Rejected Top Candidates (Below Confidence Threshold)"):
+            for item in retrieval.results[:3]:
+                st.caption(
+                    f"doc_id={item.doc_id} | sem={item.semantic_score:.3f} | bm25={item.bm25_score:.2f}: {item.text}"
+                )
+
+
+def _render_profiler_panel(
+    latest: RagQueryResponse | None,
+    metrics: MetricsResponse | None,
+    history: list[dict[str, Any]],
+) -> None:
+    st.subheader("Latency & Hardware Profiler")
+    if latest is not None:
+        lat = latest.latency
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric("Retrieval (ms)", f"{lat.retrieval_ms:.2f}")
+        c2.metric("TTFT (ms)", f"{lat.ttft_ms:.1f}")
+        c3.metric("Speed (tok/s)", f"{lat.tokens_per_sec:.2f}")
+        c4.metric("Total Query (ms)", f"{lat.total_ms:.1f}")
+        c5.metric("Context Budget", f"{latest.prompt_tokens_used} / {latest.n_ctx}")
+        ratio = min(1.0, float(latest.prompt_tokens_used) / max(1, latest.n_ctx))
+        st.progress(ratio, text=f"Prompt context utilization: {latest.prompt_tokens_used}/{latest.n_ctx} tokens")
+    else:
+        st.info("Submit an offline RAG query to capture live retrieval, TTFT, tok/s, and memory telemetry.")
+
+    if history:
+        st.markdown("**Recent Queries — Stage Latency & Footprint**")
+        st.dataframe(history, width="stretch", hide_index=True)
+        chart_rows = [
+            {
+                "Retrieval (ms)": r["Retrieval (ms)"],
+                "TTFT (ms)": r["TTFT (ms)"],
+                "Total (ms)": r["Total (ms)"],
+            }
+            for r in history
+        ]
+        st.line_chart(chart_rows, width="stretch")
+
+        mem_rows = [{"RSS (MB)": r["RSS (MB)"], "Peak VRAM (MB)": r["Peak VRAM (MB)"]} for r in history]
+        st.bar_chart(mem_rows, width="stretch")
+
+    if metrics is not None:
+        st.markdown("**Local API Service Telemetry (`/metrics`)**")
+        m1, m2, m3, m4, m5, m6 = st.columns(6)
+        m1.metric("Requests", metrics.requests_total)
+        m2.metric("Abstentions", metrics.abstentions_total)
+        m3.metric("Errors", metrics.errors_total)
+        m4.metric("Warm p50 / p95", f"{metrics.warm_latency_p50_ms:.0f} / {metrics.warm_latency_p95_ms:.0f} ms")
+        m5.metric("Cold Start", f"{metrics.cold_start_total_ms:.0f} ms")
+        m6.metric("Peak RSS / VRAM", f"{metrics.process_rss_mb:.0f} / {metrics.peak_vram_mb:.0f} MB")
+
+
+if "query_history" not in st.session_state:
+    st.session_state["query_history"] = []
+if "last_response" not in st.session_state:
+    st.session_state["last_response"] = None
+if "last_retrieval" not in st.session_state:
+    st.session_state["last_retrieval"] = None
+
+client = _get_api_client()
 
 with st.sidebar:
-    st.header("Pipeline Controls")
-
-    corpus_options = ["Demo Corpus (8 docs)"]
-    if Path("data/medqa_raw/val.jsonl").exists():
-        corpus_options.append("MedQA Clinical Passages (1,272 docs)")
-    corpus_options.append("Custom Text Corpus")
-
-    selected_corpus_label = st.selectbox("Knowledge Base Corpus", corpus_options, index=0)
-    custom_text_input = ""
-    if selected_corpus_label == "Custom Text Corpus":
-        custom_text_input = st.text_area(
-            "Paste documents (one passage per line):",
-            value=(
-                "Excess serotonin (serotonin syndrome) can cause agitation, tremor, diaphoresis, hyperreflexia, and hyperthermia.\n"
-                "Selective serotonin reuptake inhibitors (SSRIs) increase synaptic serotonin by inhibiting SERT reuptake.\n"
-                "Metformin is first-line therapy for type 2 diabetes and works by decreasing hepatic gluconeogenesis."
-            ),
-            height=140,
-        )
-
-    variant_label = st.selectbox("Student ONNX Model", list(student_variants.keys()), index=0)
-    selected_variant = student_variants[variant_label]
-
-    mode_label = st.selectbox(
-        "Retrieval Mode",
-        ["Hybrid (BM25 + FAISS RRF)", "FAISS Semantic Only", "BM25 Lexical Only"],
+    st.header("Offline RAG Controls")
+    corpus_id = st.selectbox("Local Indexed Corpus", options=["demo", "med_knowledge", "medqa_val"], key="corpus_id")
+    variant_choice = st.selectbox(
+        "ONNX Retriever Variant",
+        options=["auto (recommended)", "medqa_ft_int8", "med_rationale_int8", "distilled_int8"],
         index=0,
+        key="retriever_variant_choice",
     )
-    mode_map: Dict[str, RetrievalMode] = {
-        "Hybrid (BM25 + FAISS RRF)": "hybrid",
-        "FAISS Semantic Only": "semantic",
-        "BM25 Lexical Only": "bm25",
-    }
-    retrieval_mode = mode_map[mode_label]
-
-    index_type_label = st.radio("FAISS Index Type", ["hnsw", "flat"], horizontal=True, index=0)
-    index_type: IndexType = "hnsw" if index_type_label == "hnsw" else "flat"
-
-    top_k = st.slider("Top-K Retrieval Candidates", min_value=3, max_value=20, value=10)
-    use_reranker = st.checkbox("Enable Cross-Encoder Re-Ranker", value=True)
-    reranker_top_n = st.slider("Re-Ranked Context Passages", min_value=1, max_value=5, value=3, disabled=not use_reranker)
-    min_confidence = st.slider("Min Semantic Confidence Threshold", min_value=0.0, max_value=0.80, value=0.40, step=0.05)
-    abstain_low_conf = st.checkbox("Abstain on Low Retrieval Confidence", value=True)
-    enable_teacher = st.checkbox(
-        "Compare Teacher Model (BGE-Large 335M)",
-        value=False,
-        help="Optional: downloads BGE-Large 335M (~1.34 GB) on first enable to compare against the 22.9 MB INT8 student.",
+    resolved_variant = (
+        ("med_rationale_int8" if corpus_id == "med_knowledge" else "medqa_ft_int8")
+        if variant_choice == "auto (recommended)"
+        else variant_choice
     )
+    st.caption(f"Active Retriever: `{resolved_variant}`")
+    mode_label = st.radio(
+        "Retrieval Mode",
+        options=list(_MODE_LABELS.keys()),
+        index=0,
+        key="retrieval_mode_label",
+    )
+    retrieval_mode = _MODE_LABELS[mode_label]
+    top_k = st.slider("Top-K Passages", min_value=1, max_value=20, value=5, key="top_k")
+    use_reranker = st.checkbox("Stage-2 Local Cross-Encoder Rerank", value=False, key="use_reranker")
+    max_output_tokens = st.slider("Max Output Tokens", min_value=32, max_value=256, value=140, key="max_output_tokens")
+    abstain_toggle = st.checkbox("Abstain Below Confidence Threshold", value=True, key="abstain_toggle")
+    stream_toggle = st.checkbox("Stream Tokens via SSE", value=True, key="stream_toggle")
+    if st.button("Refresh /health", key="refresh_health"):
+        st.rerun()
 
-    if "rebuild_nonce" not in st.session_state:
-        st.session_state.rebuild_nonce = 0
-    if st.button("Rebuild Persisted FAISS Index"):
-        st.session_state.rebuild_nonce += 1
-
-if selected_corpus_label.startswith("Demo"):
-    corpus_key = "demo"
-    active_docs = DEMO_DOCUMENTS
-elif selected_corpus_label.startswith("MedQA"):
-    corpus_key = "medqa_qa"
-    active_docs = load_medqa_passages("data/medqa_raw/val.jsonl")
-else:
-    corpus_key = "custom"
-    active_docs = [line.strip() for line in custom_text_input.splitlines() if line.strip()]
-    if not active_docs:
-        active_docs = DEMO_DOCUMENTS
+health_data: HealthResponse | None = None
+metrics_data: MetricsResponse | None = None
+conn_err_msg: str | None = None
 
 try:
-    cross_encoder, llm = load_reranker_and_llm()
-    student_tok, student_session, _ = load_student_runtime(
-        selected_variant["onnx_path"], selected_variant["hf_dir"]
+    health_data = client.fetch_health()
+    metrics_data = client.fetch_metrics()
+except (httpx.HTTPError, EdgeRuntimeError) as exc:
+    conn_err_msg = str(exc)
+
+_render_status_bar(health_data, conn_err_msg)
+
+tab_console, tab_artifacts = st.tabs(["Offline RAG Console & Profiler", "Offline Model & Training Artifacts"])
+
+with tab_console:
+    presets = _PRESET_QUERIES.get(corpus_id, _PRESET_QUERIES["demo"])
+    selected_preset = st.selectbox("Sample Edge Prompts", options=["(Custom)", *presets], key=f"preset_{corpus_id}")
+    default_prompt = presets[0] if selected_preset == "(Custom)" else selected_preset
+
+    query_text = st.text_input(
+        "Ask a grounded question against the verified local corpus:",
+        value=default_prompt,
+        key=f"query_input_{corpus_id}",
     )
-    student_store, student_cached, student_idx_dir, student_build_ms = get_student_vector_store(
-        corpus_key=corpus_key,
-        documents=tuple(active_docs),
-        variant_key=selected_variant["key"],
-        onnx_path=selected_variant["onnx_path"],
-        hf_dir=selected_variant["hf_dir"],
-        index_type=index_type,
-        rebuild_nonce=st.session_state.rebuild_nonce,
+
+    run_clicked = st.button(
+        "Run Air-Gapped RAG Query",
+        type="primary",
+        key="run_rag_query",
+        disabled=(health_data is None or not query_text.strip()),
     )
-    pipeline_ready = True
-except Exception as exc:
-    st.error(f"Error loading pipeline components: {exc}")
-    pipeline_ready = False
 
-with st.sidebar:
-    st.divider()
-    st.subheader("System & Vector Store Telemetry")
-    if pipeline_ready:
-        ram_mb = psutil.Process().memory_info().rss / 1e6 if psutil is not None else 0.0
-        st.metric("Process RAM", f"{ram_mb:.0f} MB" if psutil else "N/A")
-        st.metric("Indexed Vectors (ntotal)", f"{student_store.index.ntotal} ({student_store.dim}-d)")
-        if student_idx_dir and (Path(student_idx_dir) / "index.faiss").exists():
-            idx_kb = (Path(student_idx_dir) / "index.faiss").stat().st_size / 1024.0
-            status_txt = "Loaded from disk cache" if student_cached else f"Built in {student_build_ms:.1f} ms"
-            st.caption(f"FAISS Persistence: {status_txt} ({idx_kb:.1f} KB on disk)")
-        else:
-            st.caption(f"In-memory index built in {student_build_ms:.1f} ms")
-
-tab_live, tab_metrics = st.tabs(["🔍 Live RAG & Retrieval Comparison", "📊 Benchmarks & Training Metrics"])
-
-with tab_live:
-    default_q = (
-        "What are the symptoms and management of excess serotonin?"
-        if corpus_key != "demo"
-        else "How do we speed up and compress models for edge devices?"
-    )
-    query = st.text_input("Enter your RAG search query:", value=default_q)
-
-    if pipeline_ready and query:
-        col1, col2, col3 = st.columns(3)
-
-        with col1:
-            if enable_teacher:
-                teacher_tok, teacher_model = load_teacher_model()
-                teacher_store, _, _, _ = get_teacher_vector_store(
-                    corpus_key=corpus_key,
-                    documents=tuple(active_docs),
-                    index_type=index_type,
-                    rebuild_nonce=st.session_state.rebuild_nonce,
-                )
-                t0 = time.perf_counter()
-                teacher_q_emb = (
-                    None
-                    if retrieval_mode == "bm25"
-                    else encode_teacher_texts([query], teacher_tok, teacher_model)
-                )
-                teacher_results = teacher_store.search(
-                    query_embedding=teacher_q_emb,
-                    top_k=min(3, len(active_docs)),
-                    query_text=query,
-                    mode=retrieval_mode,
-                )
-                t_latency = (time.perf_counter() - t0) * 1000
-                _render_retrieval_column(
-                    "<h3 style='color: #FF8E53;'>🔍 Column 1: Teacher Model</h3>",
-                    f"BAAI/bge-large-en-v1.5 (335M) | FAISS {index_type.upper()} | {retrieval_mode}",
-                    t_latency,
-                    slow_badge=True,
-                    results=teacher_results,
-                )
-            else:
-                st.markdown("<h3 style='color: #FF8E53;'>🔍 Column 1: Teacher Model</h3>", unsafe_allow_html=True)
-                st.info("Enable 'Compare Teacher Model' in the sidebar to run the 335M BGE-Large baseline.")
-
-        with col2:
-            t0 = time.perf_counter()
-            student_q_emb = (
-                None
-                if retrieval_mode == "bm25"
-                else encode_onnx_texts([query], student_tok, student_session, max_length=256)
-            )
-            student_candidates = student_store.search(
-                query_embedding=student_q_emb,
-                top_k=min(top_k, len(active_docs)),
-                query_text=query,
+    if run_clicked and health_data is not None and query_text.strip():
+        req = RagQueryRequest(
+            query=query_text.strip(),
+            retrieval=RetrieveRequest(
+                query=query_text.strip(),
+                corpus_id=corpus_id,
+                retriever_variant=resolved_variant,
                 mode=retrieval_mode,
-            )
-            retrieval_latency = (time.perf_counter() - t0) * 1000
+                top_k=top_k,
+                use_reranker=use_reranker,
+            ),
+            max_output_tokens=max_output_tokens,
+            abstain_on_low_confidence=abstain_toggle,
+            stream=stream_toggle,
+        )
 
-            rerank_latency = 0.0
-            display_student = student_candidates
-            if use_reranker and student_candidates:
-                t_r = time.perf_counter()
-                pairs = [[query, item["text"]] for item in student_candidates]
-                rerank_scores = cross_encoder.predict(pairs)
-                ranked = []
-                for item, r_score in zip(student_candidates, rerank_scores):
-                    updated = dict(item)
-                    updated["rerank_score"] = float(r_score)
-                    ranked.append(updated)
-                ranked.sort(key=lambda x: x["rerank_score"], reverse=True)
-                display_student = ranked[:reranker_top_n]
-                rerank_latency = (time.perf_counter() - t_r) * 1000
+        answer_placeholder = st.empty()
+        retrieved_obj: RetrieveResponse | None = None
+        final_obj: RagQueryResponse | None = None
+
+        try:
+            if stream_toggle:
+                chunks: list[str] = []
+                for event_name, payload in client.stream_query(req):
+                    if event_name == "retrieval":
+                        retrieved_obj = payload
+                    elif event_name == "delta":
+                        chunks.append(payload.token)
+                        answer_placeholder.markdown(f"**Streaming Local Answer:**\n\n{''.join(chunks)}")
+                    elif event_name == "final":
+                        final_obj = payload
             else:
-                display_student = student_candidates[:3]
+                final_obj = client.query(req)
 
-            onnx_mb = Path(selected_variant["onnx_path"]).stat().st_size / 1e6
-            _render_retrieval_column(
-                "<h3 style='color: #FF4B4B;'>⚡ Column 2: Student + Hybrid/FAISS</h3>",
-                f"{variant_label} ({onnx_mb:.1f} MB) | FAISS {index_type.upper()} | {retrieval_mode}"
-                + (f" + Rerank ({rerank_latency:.1f} ms)" if use_reranker else ""),
-                retrieval_latency,
-                slow_badge=False,
-                results=display_student,
-            )
+            if final_obj is not None:
+                answer_placeholder.markdown(f"**Grounded Local Answer ({final_obj.model_id}):**\n\n{final_obj.answer}")
+                st.session_state["last_response"] = final_obj
+                st.session_state["last_retrieval"] = retrieved_obj
+                try:
+                    metrics_data = client.fetch_metrics()
+                except (httpx.HTTPError, EdgeRuntimeError):
+                    pass
+                st.session_state["query_history"].append(format_profiler_history_row(final_obj, metrics_data))
+                st.session_state["query_history"] = st.session_state["query_history"][-25:]
+        except (httpx.HTTPError, EdgeRuntimeError) as exc:
+            st.error(f"Offline RAG execution error: {exc}")
+    elif st.session_state.get("last_response") is not None:
+        prev_resp: RagQueryResponse = st.session_state["last_response"]
+        st.markdown(f"**Latest Grounded Answer ({prev_resp.model_id}):**\n\n{prev_resp.answer}")
 
-        with col3:
-            st.markdown("<h3 style='color: #10B981;'>🤖 Column 3: Full Local RAG</h3>", unsafe_allow_html=True)
-            st.caption("Retriever + FAISS/BM25 + Optional Cross-Encoder + Phi-2 2.7B (INT4 GGUF)")
+    if st.session_state.get("last_response") is not None:
+        _render_citations(st.session_state["last_response"], st.session_state.get("last_retrieval"))
 
-            confidence = assess_retrieval_confidence(display_student, min_semantic_score=min_confidence)
-            top_passages = [item["text"] for item in display_student]
+    st.divider()
+    _render_profiler_panel(
+        latest=st.session_state.get("last_response"),
+        metrics=metrics_data,
+        history=st.session_state.get("query_history", []),
+    )
 
-            t0 = time.perf_counter()
-            if not confidence["confident"] and abstain_low_conf:
-                answer = (
-                    "⚠️ Insufficient evidence in the indexed local corpus to answer this query reliably. "
-                    "Try switching to the MedQA Clinical Passages or Custom Text Corpus in the sidebar."
-                )
-            else:
-                context_str = "\n".join(f"- {p}" for p in top_passages)
-                rule = (
-                    "Answer the user's question accurately using only the context provided below."
-                    if confidence["confident"]
-                    else "If the context does not contain the answer, clearly state that the documents do not cover it."
-                )
-                prompt = (
-                    f"Instruct: {rule}\n"
-                    f"Context:\n{context_str}\n\n"
-                    f"Question: {query}\n"
-                    "Output:\n"
-                )
-                output = llm(
-                    prompt,
-                    max_tokens=180,
-                    stop=["<|endoftext|>", "Instruct:", "\n\n"],
-                    echo=False,
-                )
-                answer = output["choices"][0]["text"].strip()
-            gen_latency = (time.perf_counter() - t0) * 1000
-            total_latency = retrieval_latency + rerank_latency + gen_latency
-
-            st.markdown(
-                f"<div class='latency-badge'>Total Latency: {total_latency:.2f} ms</div>",
-                unsafe_allow_html=True,
-            )
-            if not confidence["confident"]:
-                st.warning(confidence["reason"])
-
-            st.markdown("<div class='card'>", unsafe_allow_html=True)
-            st.markdown("<strong>Context Passages Used:</strong>", unsafe_allow_html=True)
-            for p in top_passages:
-                st.markdown(
-                    f"<div style='font-size: 0.84rem; color: #8A92A6; margin-bottom: 6px;'>• {p}</div>",
-                    unsafe_allow_html=True,
-                )
-            st.markdown("<hr style='border-color: rgba(255,255,255,0.08);'>", unsafe_allow_html=True)
-            st.markdown(
-                f"<strong>Generated Answer:</strong><br><div style='margin-top: 6px;'>{answer}</div>",
-                unsafe_allow_html=True,
-            )
-            st.markdown("</div>", unsafe_allow_html=True)
-
-with tab_metrics:
-    st.subheader("Artifact Footprint & Compression Summary")
-    artifact_paths = [
-        ("Student FP32 ONNX (Distilled)", "outputs/harness_lm/student_onnx/student_encoder.onnx"),
-        ("Student INT8 ONNX (Distilled)", "outputs/harness_lm/student_onnx/student_encoder_quantized.onnx"),
-        ("Student FP32 ONNX (MedQA Fine-Tuned)", "outputs/medqa_student.onnx"),
-        ("Student INT8 ONNX (MedQA Fine-Tuned)", "outputs/medqa_student_quantized.onnx"),
-        ("Phi-2 2.7B 4-bit GGUF", "models/phi-2.Q4_K_M.gguf"),
-    ]
-    artifact_rows = [
-        {"Component": label, "Path": path, "Size (MB)": round(Path(path).stat().st_size / 1e6, 2)}
-        for label, path in artifact_paths
-        if Path(path).exists()
-    ]
-    if artifact_rows:
-        st.dataframe(artifact_rows, use_container_width=True, hide_index=True)
-
-    col_m1, col_m2 = st.columns(2)
-    with col_m1:
-        st.subheader("MedQA Fine-Tuning Metrics")
-        medqa_ft_metrics = _load_json_if_exists("outputs/medqa_training_metrics.json")
-        if medqa_ft_metrics:
-            st.json(medqa_ft_metrics)
+with tab_artifacts:
+    st.subheader("Offline Training & Verification Artifacts")
+    c_left, c_right = st.columns(2)
+    with c_left:
+        medqa_ft = _load_json_if_exists("outputs/medqa_training_metrics.json")
+        if medqa_ft:
+            st.markdown("**MedQA Bi-Encoder Fine-Tuning Metrics**")
+            st.json(medqa_ft)
         else:
-            st.info("Run `scripts/finetune_medqa.py` to populate `outputs/medqa_training_metrics.json`.")
-
-        distill_metrics = _load_json_if_exists("outputs/harness_lm/training_metrics.json")
-        if distill_metrics:
-            st.subheader("Distillation Metrics")
-            st.json(distill_metrics)
-
-    with col_m2:
-        st.subheader("MedQA End-to-End RAG Evaluation")
+            st.info("No `outputs/medqa_training_metrics.json` found on disk.")
+        qwen_qlora = _load_json_if_exists("outputs/qwen15b_qlora_metrics.json")
+        if qwen_qlora:
+            st.markdown("**Qwen2.5-1.5B Clinical Rationale QLoRA Metrics**")
+            st.json(qwen_qlora)
+        med_rat = _load_json_if_exists("outputs/medqa_rationale_metrics.json")
+        if med_rat:
+            st.markdown("**Medical Rationale Retriever Metrics (`med_rationale_int8`)**")
+            st.json(med_rat)
+    with c_right:
+        clinical_eval = _load_json_if_exists("results/clinical_improvement_eval.json")
+        if clinical_eval:
+            st.markdown("**Clinical End-to-End Evaluation (`results/clinical_improvement_eval.json`)**")
+            st.json(clinical_eval)
         medqa_eval = _load_json_if_exists("results/medqa_top10_eval.json")
         if medqa_eval:
+            st.markdown("**MedQA Top-10 Evaluation**")
             st.json(medqa_eval)
-
         if Path("outputs/medqa_training_plot.png").exists():
-            st.subheader("MedQA Training Curve")
-            st.image("outputs/medqa_training_plot.png", use_container_width=True)
+            st.image("outputs/medqa_training_plot.png", caption="MedQA Contrastive Fine-Tuning Curve", width="stretch")

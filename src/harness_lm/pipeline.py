@@ -6,11 +6,20 @@ import argparse
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import numpy as np
+
+# Pre-load PyArrow & Pandas before PyTorch on Windows to avoid arrow.dll 0xc0000005 init conflicts.
+try:
+    import pyarrow  # noqa: F401
+    import pandas  # noqa: F401
+except ImportError:
+    pass
+
 import torch
 
 # PyTorch Compatibility Layer (MUST be run before importing transformers/sentence_transformers)
@@ -141,6 +150,7 @@ class RAGPipeline:
             n_threads=6,
             temperature=0.7,
         )
+        self._llm_lock = threading.Lock()
 
         print("Indexing corpus in FAISS vector store...")
         self.corpus = DEMO_DOCUMENTS
@@ -274,13 +284,15 @@ class RAGPipeline:
                 "Output:\n"
             )
 
-        output = self.llm(
-            prompt,
-            max_tokens=64 if options else 256,
-            stop=["<|endoftext|>", "Instruct:", "\n\n"],
-            echo=False,
-            temperature=0.0 if options else 0.7,
-        )
+        with self._llm_lock:
+            self.llm.reset()
+            output = self.llm(
+                prompt,
+                max_tokens=64 if options else 256,
+                stop=["<|endoftext|>", "Instruct:", "\n\n"],
+                echo=False,
+                temperature=0.0 if options else 0.7,
+            )
         return output["choices"][0]["text"].strip()
 
 
