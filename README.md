@@ -166,8 +166,10 @@ Option accuracy has five options per question, so chance is one in five.
 ### MedQA RAG with Phi-2 (official test split)
 
 <!-- MEDQA_RAG_TABLE:BEGIN -->
-The numbers for this table come from `results/medqa_rag_eval.json` (`harness-lm eval-medqa --eval-split test`);
-they are filled in once that evaluation has finished.
+Not measured yet with the current code; no number is quoted until `results/medqa_rag_eval.json` exists. Produce
+it with `harness-lm eval-medqa --eval-split test --corpus-split train` (Phi-2 on CPU takes about 30 s per
+question for the four configurations; add `--limit 200` for a seeded sample) and copy the accuracy, 95 % CI,
+parse-failure rate and McNemar p of each configuration from that file into a table here.
 <!-- MEDQA_RAG_TABLE:END -->
 
 ### About the committed encoders
