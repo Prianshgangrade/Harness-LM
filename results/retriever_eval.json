@@ -1,0 +1,46 @@
+{
+  "schema": "harness-lm.results.v1",
+  "created_utc": "2026-12-14T16:31:03Z",
+  "provenance": {
+    "command": "python scripts/eval_retriever.py --split test",
+    "git_commit": "8a6829878ccead7c2f288ec4f82922bf8efac501",
+    "python": "3.12.10",
+    "platform": "Windows-2022Server-10.0.20348-SP0",
+    "encoder": [
+      {
+        "key": "medqa_ft",
+        "onnx_sha256": "71c73a207e6d15da",
+        "max_length": 256
+      },
+      {
+        "key": "distilled",
+        "onnx_sha256": "1801641bae092f2b",
+        "max_length": 256
+      }
+    ],
+    "generator": null,
+    "packages": {
+      "numpy": "2.5.5",
+      "onnxruntime": "1.32.0",
+      "faiss": "1.16.1",
+      "tokenizers": "0.23.3",
+      "llama_cpp": "0.3.38"
+    }
+  },
+  "split": "test",
+  "candidate_pool": 10080,
+  "encoders": {
+    "medqa_ft": {
+      "mrr_at_10": 0.04044813526353196,
+      "recall_at_10": 0.10919088766692851,
+      "option_accuracy": 0.22545168892380205,
+      "n": 1273
+    },
+    "distilled": {
+      "mrr_at_10": 0.014930049003104776,
+      "recall_at_10": 0.032992930086410056,
+      "option_accuracy": 0.19402985074626866,
+      "n": 1273
+    }
+  }
+}

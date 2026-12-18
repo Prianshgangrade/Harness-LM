@@ -1,213 +1,446 @@
-"""Offline comparison benchmark evaluating baseline Phi-2 vs Qwen2.5-1.5B QLoRA + curated knowledge RAG."""
+"""Clinical RAG evaluation on MedMCQA validation (context/02 §19b + §22, decision D25).
+
+Loads the MedMCQA `validation` split written by `scripts/build_medical_datasets.py`
+(`data/medmcqa/validation.jsonl`; never downloads), keeps the single-answer 4-option rows, draws a seeded sample
+(`--limit`, default 500, `--seed`, default 42) and scores the pre-registered one-factor configurations of
+`harness_lm.clinical_eval.CLINICAL_CONFIGS` with `evaluate_clinical_rag`: strict letter parsing, Wilson CIs,
+leakage guard per corpus, paired exact McNemar tests against each declared baseline with Holm-adjusted p-values.
+A config whose model / corpus / encoder / reranker is unavailable is recorded as skipped with the reason.
+
+Results go to `Paths.clinical_eval_results` (per-question predictions in the sibling `.predictions.jsonl`).
+`--encoder` / `--top-k` override the pre-registered settings; the payload then records them under `overrides` and
+`preregistered: false` (such a run is a selection run, context/04 §1).
+
+`--smoke`: a deterministic fake engine (per model template / style), a hashing encoder, a word-overlap reranker
+and tiny generated corpora in a temporary root (nothing of the repository is read); writes
+`clinical_rag_eval_synthetic.json` under the current root's results folder unless `--output` is given, never the
+default output path. Two smoke runs differ only in `created_utc` (latencies are recorded as 0 ms in smoke mode).
+
+Usage:
+    python scripts/eval_clinical_rag.py [--limit 500] [--seed 42] [--configs all|phi2|<name,...>] [--top-k 3]
+                                        [--encoder KEY] [--output PATH] [--smoke]
+"""
 
 from __future__ import annotations
 
-import argparse
-import json
-import re
-import time
+import sys
 from pathlib import Path
+
+_REPO = Path(__file__).resolve().parents[1]
+if str(_REPO / "src") not in sys.path:
+    sys.path.insert(0, str(_REPO / "src"))
+
+import argparse
+import hashlib
+import json
+import random
+import re
+import tempfile
+from collections.abc import Callable, Sequence
 from typing import Any
 
-# Guard Windows arrow.dll init before torch imports
-import datasets
-import pandas  # noqa: F401
-import psutil
-import pyarrow  # noqa: F401
+import numpy as np
 
-from harness_lm.contracts import RagQueryRequest, RetrieveRequest
-from harness_lm.offline_asset_manager.config import enforce_offline_env
-from harness_lm.rag_orchestrator import RagOrchestrator
-
-enforce_offline_env()
-
-_OPTION_LETTERS = ("A", "B", "C", "D")
-_ANSWER_LETTER_RE = re.compile(
-    r"(?:final\s+answer\s*[:\-]?\s*|\banswer\s*[:\-]?\s*|^\s*)\(?([A-F])\)?(?=[\s\.\)\:\-,]|$)",
-    re.IGNORECASE | re.MULTILINE,
+from harness_lm import data
+from harness_lm.clinical_eval import (
+    CLINICAL_LETTERS,
+    DEFAULT_CLINICAL_LIMIT,
+    evaluate_clinical_rag,
+    knowledge_build_info,
+    load_medmcqa_validation,
+    select_configs,
 )
-_FALLBACK_LETTER_RE = re.compile(r"\(([A-F])\)")
+from harness_lm.config import GenerationSettings, Paths
+from harness_lm.data import LeakageError
+from harness_lm.errors import HarnessError
+from harness_lm.evaluation import build_provenance, latency_summary, sample_examples, write_results
+from harness_lm.offline import apply_offline_env
 
-ACUPUNCTURE_CASE = {
-    "id": "USER_ACUPUNCTURE_CASESERIES",
-    "query": (
-        "A study is designed to evaluate the feasibility of acupuncture in children with chronic headaches. "
-        "Sixty children with chronic headaches are recruited for the study. In addition to their usual therapy, "
-        "all children are treated with acupuncture three times a week for 2 months. Which of the following "
-        "best describes this study design?\n"
-        "(A) Case-control\n"
-        "(B) Case series\n"
-        "(C) Crossover\n"
-        "(D) Cross-sectional\n"
-        "(E) Historical cohort\n"
-        "(F) Randomized clinical trial"
-    ),
-    "expected_letter": "B",
-    "expected_label": "Case series",
-}
+PROG = "scripts/eval_clinical_rag.py"
+SMOKE_OUTPUT_NAME = "clinical_rag_eval_synthetic.json"
 
 
-def extract_predicted_letter(text: str) -> str | None:
-    """Extract predicted multiple-choice option letter `(A)-(F)` cleanly."""
-    clean = text.strip()
-    match = _ANSWER_LETTER_RE.search(clean)
-    if match:
-        return match.group(1).upper()
-    paren_matches = _FALLBACK_LETTER_RE.findall(clean)
-    if paren_matches:
-        return paren_matches[-1].upper()
-    return None
+# ------------------------------------------------------------------------------------------------ common
+def _progress(done: int, total: int) -> None:
+    if total and (done == total or done % max(1, total // 10) == 0):
+        print(f"  indexing {done:,} / {total:,} ({100 * done // total}%)", file=sys.stderr, flush=True)
 
 
-def load_heldout_medmcqa_eval(max_items: int = 20) -> list[dict[str, str]]:
-    """Load untouched MedMCQA validation items prioritizing Social & Preventive Medicine."""
-    ds = datasets.load_dataset("openlifescienceai/medmcqa", split="validation")
-    rows: list[dict[str, str]] = []
-    spm_rows: list[dict[str, str]] = []
-    other_rows: list[dict[str, str]] = []
-    for row in ds:
-        cop = row.get("cop")
-        if cop not in (0, 1, 2, 3):
-            continue
-        q = " ".join(str(row.get("question", "")).split())
-        opts = "\n".join(
-            f"({letter}) {' '.join(str(row.get(f'op{letter.lower()}', '')).split())}"
-            for letter in _OPTION_LETTERS
-        )
-        item = {
-            "id": str(row.get("id", "")),
-            "subject": str(row.get("subject_name", "")),
-            "query": f"{q}\n{opts}",
-            "expected_letter": _OPTION_LETTERS[int(cop)],
-            "expected_label": " ".join(str(row.get(f"op{_OPTION_LETTERS[int(cop)].lower()}", "")).split()),
-        }
-        if item["subject"] == "Social & Preventive Medicine":
-            spm_rows.append(item)
-        else:
-            other_rows.append(item)
-
-    half = max(1, max_items // 2)
-    rows.extend(spm_rows[:half])
-    rows.extend(other_rows[: max_items - len(rows)])
-    return rows
+def apply_overrides(configs: list[dict], *, encoder: str | None, top_k: int | None) -> tuple[list[dict], dict]:
+    """Apply `--encoder` / `--top-k` to the retrieval configs; returns `(configs, overrides actually given)`."""
+    overrides: dict[str, Any] = {}
+    if encoder is not None:
+        overrides["encoder"] = encoder
+    if top_k is not None:
+        overrides["top_k"] = int(top_k)
+    out = []
+    for cfg in configs:
+        c = dict(cfg)
+        if c["corpus"] is not None:
+            c.update(overrides)
+        out.append(c)
+    return out, overrides
 
 
-def evaluate_configuration(
-    label: str,
-    model_id: str,
-    corpus_id: str,
-    eval_cases: list[dict[str, str]],
-    use_reranker: bool = False,
-    retriever_variant: str = "medqa_ft_int8",
-) -> dict[str, Any]:
-    """Run deterministic offline RAG evaluation for one model + corpus pair."""
-    orch = RagOrchestrator.from_default_config(
-        preload_corpora=(corpus_id,) if retriever_variant == "medqa_ft_int8" else (),
-        model_id=model_id,
-    )
-    correct = 0
-    cited = 0
-    results: list[dict[str, Any]] = []
-    t_suite = time.perf_counter()
-
-    try:
-        all_cases = [ACUPUNCTURE_CASE, *eval_cases]
-        for case in all_cases:
-            req = RagQueryRequest(
-                query=case["query"],
-                retrieval=RetrieveRequest(
-                    query=case["query"],
-                    corpus_id=corpus_id,
-                    retriever_variant=retriever_variant,  # type: ignore[arg-type]
-                    mode="hybrid",
-                    top_k=10 if use_reranker else 5,
-                    use_reranker=use_reranker,
-                    reranker_top_n=3,
-                ),
-                max_output_tokens=180,
-                temperature=0.0,
-                abstain_on_low_confidence=False,
-                stream=False,
-            )
-            resp = orch.query(req)
-            pred = extract_predicted_letter(resp.answer)
-            is_correct = pred == case["expected_letter"] or (
-                case["expected_label"].lower() in resp.answer.lower()
-            )
-            if is_correct:
-                correct += 1
-            if resp.citations:
-                cited += 1
-            results.append(
-                {
-                    "id": case["id"],
-                    "expected": case["expected_letter"],
-                    "predicted": pred,
-                    "correct": is_correct,
-                    "retrieval_ms": round(resp.latency.retrieval_ms, 2),
-                    "tokens_per_sec": round(resp.latency.tokens_per_sec, 2),
-                    "answer_preview": resp.answer.replace("\n", " ")[:180],
-                }
-            )
-    finally:
-        rss_mb = round(float(psutil.Process().memory_info().rss) / (1024.0 * 1024.0), 2)
-        orch.close()
-
-    total_cases = 1 + len(eval_cases)
-    acupuncture_res = results[0]
-    heldout_correct = sum(1 for r in results[1:] if r["correct"])
+def build_payload(
+    result: dict,
+    *,
+    population: dict,
+    seed: int,
+    limit: int | None,
+    overrides: dict,
+    paths: Paths,
+) -> dict:
+    """The context/03 §6 clinical payload around an `evaluate_clinical_rag` result."""
     return {
-        "label": label,
-        "model_id": model_id,
-        "corpus_id": corpus_id,
-        "use_reranker": use_reranker,
-        "acupuncture_correct": acupuncture_res["correct"],
-        "acupuncture_predicted": acupuncture_res["predicted"],
-        "acupuncture_answer": acupuncture_res["answer_preview"],
-        "heldout_correct": heldout_correct,
-        "heldout_total": len(eval_cases),
-        "heldout_accuracy_pct": round(100.0 * heldout_correct / max(1, len(eval_cases)), 2),
-        "overall_accuracy_pct": round(100.0 * correct / max(1, total_cases), 2),
-        "citation_rate_pct": round(100.0 * cited / max(1, total_cases), 2),
-        "rss_mb": rss_mb,
-        "elapsed_sec": round(time.perf_counter() - t_suite, 2),
-        "samples": results[:6],
+        "dataset": "medmcqa",
+        "eval_split": "validation",
+        "n": result["n"],
+        "seed": seed,
+        "limit": limit,
+        "letters": result["letters"],
+        "population": population,
+        "chance_accuracy": result["chance_accuracy"],
+        "majority_letter": result["majority_letter"],
+        "preregistered": not overrides,
+        "overrides": overrides,
+        "configs": result["configs"],
+        "comparisons": result["comparisons"],
+        "comparisons_not_run": result["comparisons_not_run"],
+        "knowledge_build": knowledge_build_info(paths),
     }
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Evaluate baseline vs improved clinical RAG offline.")
-    parser.add_argument("--max-heldout", type=int, default=16)
-    parser.add_argument("--out", default="results/clinical_improvement_eval.json")
-    parser.add_argument("--include-qwen", action="store_true")
-    args = parser.parse_args()
+def run(
+    args: argparse.Namespace,
+    argv: Sequence[str],
+    *,
+    data_paths: Paths,
+    engine_for: Callable[[str], Any],
+    pipeline_for: Callable[[dict], Any],
+    settings_for: Callable[[str], GenerationSettings],
+    index_dir_for: Callable[[str, str], Path | None] | None,
+    encoder_info: Callable[[], Any],
+    output: Path,
+    smoke: bool,
+) -> int:
+    from harness_lm.corpora import load_corpus
 
-    heldout = load_heldout_medmcqa_eval(args.max_heldout)
-    reports: list[dict[str, Any]] = []
-    for cfg_args in [
-        ("baseline_phi2_medqa_val", "phi2_q4", "medqa_val", False, "medqa_ft_int8"),
-        ("phi2_med_knowledge_rerank", "phi2_q4", "med_knowledge", True, "medqa_ft_int8"),
-        *(
-            [("qwen25_15b_med_qlora_rationale_rerank", "qwen25_15b_med_q4", "med_knowledge", True, "med_rationale_int8")]
-            if args.include_qwen
-            else []
-        ),
-    ]:
-        rep = evaluate_configuration(cfg_args[0], cfg_args[1], cfg_args[2], heldout, use_reranker=cfg_args[3], retriever_variant=cfg_args[4])
-        reports.append(rep)
+    eligible, population = load_medmcqa_validation(data_paths)
+    eval_examples = sample_examples(eligible, args.limit, args.seed)
+    if not eval_examples:
+        print("No eligible MedMCQA validation questions.", file=sys.stderr)
+        return 1
+    configs, overrides = apply_overrides(select_configs(args.configs), encoder=args.encoder, top_k=args.top_k)
+    print(
+        f"Evaluating {len(eval_examples)} of {population['eligible_single_4opt']} eligible MedMCQA validation "
+        f"questions with {len(configs)} config(s)...",
+        file=sys.stderr,
+    )
+    result = evaluate_clinical_rag(
+        eval_examples,
+        configs,
+        engine_for=engine_for,
+        pipeline_for=pipeline_for,
+        corpus_for=lambda key: load_corpus(key, data_paths, with_examples=True),
+        settings_for=settings_for,
+        letters=CLINICAL_LETTERS,
+        index_dir_for=index_dir_for,
+        progress=_progress,
+    )
+    if smoke:  # wall-clock latency is the only non-deterministic number; smoke runs must be reproducible
+        for entry in result["configs"].values():
+            if "latency_ms" in entry:
+                entry["latency_ms"] = latency_summary([0.0] * int(entry["n"]))
+    payload = build_payload(
+        result, population=population, seed=args.seed, limit=args.limit, overrides=overrides, paths=data_paths
+    )
+    if smoke:
+        payload["synthetic"] = True
+    ran = {c["model"] for c in configs if "skipped" not in result["configs"].get(c["name"], {"skipped": ""})}
+    provenance = build_provenance(
+        [PROG, *argv], encoder=encoder_info(), generator_settings={m: settings_for(m) for m in sorted(ran)}
+    )
+    out = write_results(output, payload, provenance)
+    for name, entry in result["configs"].items():
+        if "skipped" in entry:
+            print(f"{name}: skipped ({entry['skipped']})")
+        else:
+            lo, hi = entry["ci95"]
+            print(f"{name}: accuracy {entry['accuracy']:.3f} [{lo:.3f}, {hi:.3f}] n={entry['n']}")
+    for comp in result["comparisons"]:
         print(
-            f"[{rep['label']}] acupuncture={rep['acupuncture_predicted']} (ok={rep['acupuncture_correct']}) | "
-            f"heldout={rep['heldout_correct']}/{rep['heldout_total']} ({rep['heldout_accuracy_pct']}%) | "
-            f"rss={rep['rss_mb']} MB",
-            flush=True,
+            f"{comp['a']} vs {comp['b']} ({comp['factor']}): McNemar p={comp['mcnemar']['p_value']:.4g}, "
+            f"Holm p={comp['p_value_holm']:.4g}"
         )
-
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(reports, indent=2), encoding="utf-8")
-    print(f"Saved report to {out_path}", flush=True)
+    print("A difference is only called an improvement when the Holm-adjusted p < 0.05.")
+    print(f"Wrote {out}")
     return 0
 
 
+# ------------------------------------------------------------------------------------------------ real run
+def run_real(args: argparse.Namespace, argv: Sequence[str]) -> int:
+    from harness_lm.offline_asset_manager import OfflineAssetManager
+    from harness_lm.pipeline import RAGPipeline
+    from harness_lm.ui import index_name
+
+    paths = Paths()
+    output = Path(args.output) if args.output else paths.clinical_eval_results
+    assets = OfflineAssetManager(paths=paths)
+    edge = assets.config
+    retrieval = edge.retrieval_settings()
+
+    slot: dict[str, Any] = {}  # one loaded engine at a time (configs are ordered by model)
+
+    def engine_for(model: str) -> Any:
+        if slot.get("model") != model:
+            old = slot.pop("engine", None)
+            if old is not None and hasattr(old, "close"):
+                old.close()
+            slot["model"] = model
+            slot["engine"] = assets.load_llm(model)  # explicit request: AssetError when missing / refused
+        return slot["engine"]
+
+    encoders: dict[str, Any] = {}
+    pipelines: dict[tuple[str, bool], Any] = {}
+    reranker: list[Any] = []
+
+    def pipeline_for(cfg: dict) -> Any:
+        key = (str(cfg["encoder"]), bool(cfg["use_reranker"]))
+        if key not in pipelines:
+            if key[0] not in encoders:
+                encoders[key[0]] = assets.load_encoder(key[0], workers=retrieval.encode_workers)
+            rr = None
+            if key[1]:
+                if not reranker:
+                    reranker.append(RAGPipeline._load_reranker(assets, paths))
+                rr = reranker[0]
+            pipelines[key] = RAGPipeline(
+                encoders[key[0]], retrieval, reranker=rr, rerank_settings=edge.rerank_settings()
+            )
+        return pipelines[key]
+
+    try:
+        return run(
+            args,
+            argv,
+            data_paths=paths,
+            engine_for=engine_for,
+            pipeline_for=pipeline_for,
+            settings_for=lambda model: edge.generation_settings(model, paths),
+            index_dir_for=lambda corpus_key, enc: paths.index_dir(index_name(corpus_key, enc, retrieval.index_type)),
+            encoder_info=lambda: list(encoders.values()),  # the encoders actually loaded
+            output=output,
+            smoke=False,
+        )
+    finally:
+        engine = slot.get("engine")
+        if engine is not None and hasattr(engine, "close"):
+            engine.close()
+
+
+# ------------------------------------------------------------------------------------------------ smoke
+_SYLLABLES = ("ka", "lo", "mi", "ra", "tu", "ve", "zo", "pi", "da", "ne", "su", "fo")
+
+
+def _vocab(rng: random.Random, n: int) -> list[str]:
+    """`n` distinct generated pseudo-words (no real clinical text anywhere in smoke data)."""
+    words: set[str] = set()
+    while len(words) < n:
+        words.add("".join(rng.choice(_SYLLABLES) for _ in range(3)))
+    return sorted(words)
+
+
+def _smoke_item(rng: random.Random, vocab: list[str], rid: str, n_options: int) -> dict:
+    stem = " ".join(rng.sample(vocab, 10))
+    values = rng.sample(vocab, n_options)
+    letters = "ABCDE"[:n_options]
+    gold = rng.randrange(n_options)
+    return {
+        "id": rid,
+        "subject": "Synthetic",
+        "meta_info": "Synthetic",
+        "question": f"{stem}?",
+        "answer_idx": letters[gold],
+        "answer": values[gold],
+        "options": [{"key": k, "value": v} for k, v in zip(letters, values, strict=True)],
+    }
+
+
+def make_smoke_root(root: Path, seed: int = 0) -> Paths:
+    """Tiny generated MedMCQA splits, med-knowledge corpus + build manifest and MedQA train under `root`."""
+    paths = Paths(root=root)
+    rng = random.Random(f"clinical-smoke-{seed}")
+    vocab = _vocab(rng, 400)
+    validation = [_smoke_item(rng, vocab, f"v{i:03d}", 4) for i in range(24)]
+    validation.append({**_smoke_item(rng, vocab, "vmulti", 4), "choice_type": "multi"})  # ineligible
+    train = [_smoke_item(rng, vocab, f"t{i:03d}", 4) for i in range(40)]
+    data.write_jsonl(paths.medmcqa_split("validation"), validation)
+    data.write_jsonl(paths.medmcqa_split("train"), [{**r, "explanation": "x"} for r in train])
+    corpus = []
+    for r in train:  # explanation-like passages mentioning a few stem words and the gold option
+        words = r["question"].rstrip("?").split()
+        corpus.append(
+            {
+                "id": f"mmq-{r['id']}",
+                "source": "medmcqa_train",
+                "subject": "Synthetic",
+                "text": f"{' '.join(words[:4])} relates to {r['answer']}.",
+            }  # fmt: skip
+        )
+    for r in validation[:6]:  # passages about evaluation items' topics (allowed: rule P needs 8-gram overlap)
+        words = r["question"].rstrip("?").split()
+        corpus.append(
+            {
+                "id": f"pqa-{r['id']}",
+                "source": "pubmedqa_artificial",
+                "subject": "",
+                "text": f"{' '.join(words[:3])} is associated with {r['answer']}.",
+            }  # fmt: skip
+        )
+    corpus.sort(key=lambda row: row["id"])
+    data.write_jsonl(paths.med_knowledge_corpus, corpus)
+    manifest = {
+        "schema": "harness-lm.knowledge-build.v1",
+        "synthetic": True,
+        "counts": {"corpus": {"total": len(corpus)}},
+        "outputs": {paths.relative(paths.med_knowledge_corpus): {"rows": len(corpus)}},
+    }
+    paths.med_knowledge_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    medqa = [_smoke_item(rng, vocab, f"m{i:03d}", 5) for i in range(30)]
+    data.write_jsonl(paths.medqa_split("train"), [{k: v for k, v in r.items() if k != "id"} for r in medqa])
+    return paths
+
+
+class SmokeEncoder:
+    """Deterministic bag-of-words hashing encoder (unit rows) for --smoke."""
+
+    def __init__(self, dim: int = 64) -> None:
+        self.dim = dim
+        self.signature = f"smoke-hashing-{dim}"
+        self.key = "smoke-hashing"
+        self.max_length = 256
+
+    def encode(self, texts: Sequence[str], *, progress: Any = None) -> np.ndarray:
+        out = np.zeros((len(texts), self.dim), dtype=np.float32)
+        for i, text in enumerate(texts):
+            for word in re.findall(r"\w+", str(text).casefold()):
+                out[i, int(hashlib.sha1(word.encode("utf-8")).hexdigest()[:8], 16) % self.dim] += 1.0
+            norm = float(np.linalg.norm(out[i]))
+            out[i] = out[i] / norm if norm else out[i]
+            if progress is not None:
+                progress(i + 1, len(texts))
+        return out
+
+
+class SmokeReranker:
+    """Scores passages by the number of query words they contain."""
+
+    def score(self, query: str, passages: Sequence[str]) -> list[float]:
+        q = set(re.findall(r"\w+", query.casefold()))
+        return [float(len(q & set(re.findall(r"\w+", p.casefold())))) for p in passages]
+
+
+class SmokeEngine:
+    """Deterministic fake generator: answers the option named in the context, else a hash-chosen option."""
+
+    def __init__(self, model_id: str, settings: GenerationSettings) -> None:
+        self.model_id = model_id
+        self.template = settings.template
+        self.mcq_style = settings.mcq_style
+        self.mcq_max_tokens = settings.mcq_max_tokens
+        self.n_ctx = settings.n_ctx
+        self.seed = settings.seed
+
+    def count_tokens(self, text: str) -> int:
+        return len(str(text).split()) + 1
+
+    def generate(self, prompt: str, *, max_tokens: int, temperature: float, stop: Sequence[str]) -> str:
+        options = re.findall(r"^([A-D])\. (.+)$", prompt, flags=re.MULTILINE)
+        context = prompt.split("Question:")[0]
+        letter = next((k for k, v in options if v.strip() and v.strip() in context), None)
+        if letter is None:
+            digest = hashlib.sha256(f"{self.model_id}\n{prompt}".encode()).digest()
+            letter = "ABCDX"[digest[0] % 5]  # X: an unparseable answer now and then
+        if self.mcq_style == "rationale":
+            return f"Reasoning over the options.\nFinal Answer: {letter}"
+        return letter
+
+
+def run_smoke(args: argparse.Namespace, argv: Sequence[str]) -> int:
+    from harness_lm.offline_asset_manager import EdgeConfig
+    from harness_lm.pipeline import RAGPipeline
+
+    output = Path(args.output) if args.output else Paths().clinical_eval_results.with_name(SMOKE_OUTPUT_NAME)
+    edge = EdgeConfig()
+    with tempfile.TemporaryDirectory(prefix="clinical_smoke_") as tmp:
+        data_paths = make_smoke_root(Path(tmp), seed=args.seed)
+
+        def settings_for(model: str) -> GenerationSettings:
+            # relative GGUF path: provenance hashes nothing and never names the temp root
+            s = edge.generation_settings(model, data_paths)
+            return GenerationSettings(
+                **{**s.__dict__, "model_path": Path(s.resolved_model_path().name), "n_threads": 1, "n_gpu_layers": 0}
+            )
+
+        engines = {m: SmokeEngine(m, settings_for(m)) for m in ("phi2", "qwen_med")}
+        encoder = SmokeEncoder()
+        pipelines = {
+            False: RAGPipeline(encoder),
+            True: RAGPipeline(encoder, reranker=SmokeReranker()),
+        }
+        return run(
+            args,
+            argv,
+            data_paths=data_paths,
+            engine_for=lambda model: engines.get(model),
+            pipeline_for=lambda cfg: pipelines[bool(cfg["use_reranker"])],
+            settings_for=settings_for,
+            index_dir_for=None,
+            encoder_info=lambda: {"key": encoder.key, "onnx_sha256": None, "max_length": encoder.max_length},
+            output=output,
+            smoke=True,
+        )
+
+
+# ------------------------------------------------------------------------------------------------ CLI
+def _positive_int(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return n
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog=PROG, description="MedMCQA validation clinical RAG evaluation (one-factor).")
+    p.add_argument("--limit", type=_positive_int, default=DEFAULT_CLINICAL_LIMIT, help="seeded sample size (500)")
+    p.add_argument("--seed", type=int, default=42, help="sampling seed (42)")
+    p.add_argument("--configs", default="all", help="all | phi2 | comma-separated config names")
+    p.add_argument("--top-k", type=_positive_int, default=None, help="override the pre-registered top_k (3)")
+    p.add_argument("--encoder", default=None, help="override the pre-registered encoder (medqa_ft)")
+    p.add_argument("--output", type=Path, default=None, help="results JSON (default Paths.clinical_eval_results)")
+    p.add_argument("--smoke", action="store_true", help="fake engine + tiny generated corpora in a temp root")
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    apply_offline_env()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    args = build_parser().parse_args(argv)
+    try:
+        select_configs(args.configs)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    try:
+        return run_smoke(args, argv) if args.smoke else run_real(args, argv)
+    except LeakageError as exc:
+        print(f"Leakage check failed: {exc}", file=sys.stderr)
+        return 1
+    except HarnessError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

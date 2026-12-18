@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "allow": [
+      "Bash(python harness/hooks/dispatch.py:*)",
+      "Bash(python3 harness/hooks/dispatch.py:*)",
+      "Bash(sh harness/hooks/run.sh:*)",
+      "Bash(python harness/verify_local.py:*)",
+      "Bash(python3 harness/verify_local.py:*)",
+      "Bash(bash harness/quality_gate.sh:*)",
+      "Bash(python -m pytest:*)",
+      "Bash(python -m ruff:*)",
+      "Bash(.venv/Scripts/python.exe -m pytest:*)",
+      "Bash(.venv/Scripts/python.exe -m ruff:*)",
+      "Bash(.venv/bin/python -m pytest:*)",
+      "Bash(.venv/bin/python -m ruff:*)",
+      "Bash(python rag_pipeline.py:*)",
+      "Bash(python -m harness_lm.cli:*)",
+      "Bash(nvidia-smi:*)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)"
+    ],
+    "ask": [
+      "Bash(git commit:*)",
+      "Bash(git push:*)",
+      "Bash(git reset:*)",
+      "Bash(git checkout:*)",
+      "Bash(pip install:*)",
+      "Bash(python -m pip install:*)",
+      "Bash(python scripts/distill.py:*)",
+      "Bash(python scripts/finetune_medqa.py:*)",
+      "Bash(python scripts/download_medqa.py:*)",
+      "Bash(python scripts/download_model.py:*)",
+      "Edit(context/**)",
+      "Write(context/**)",
+      "Edit(CLAUDE.md)",
+      "Write(CLAUDE.md)",
+      "Edit(harness/quality_gate.sh)",
+      "Write(harness/quality_gate.sh)",
+      "Edit(harness/verify_local.py)",
+      "Write(harness/verify_local.py)",
+      "Edit(harness/hooks/**)",
+      "Write(harness/hooks/**)",
+      "Edit(.claude/settings.json)",
+      "Write(.claude/settings.json)",
+      "Edit(outputs/**)",
+      "Write(outputs/**)",
+      "Edit(data/**)",
+      "Write(data/**)",
+      "Bash(python scripts/build_medical_datasets.py:*)",
+      "Bash(python scripts/finetune_qwen_qlora.py:*)",
+      "Bash(python scripts/export_qwen_gguf.py:*)",
+      "Bash(python scripts/prepare_offline_bundle.py --fetch-reranker:*)",
+      "Bash(python scripts/preprocess_medqa.py:*)",
+      "Bash(python scripts/eval_clinical_rag.py:*)",
+      "Edit(config/edge_config.yaml)",
+      "Write(config/edge_config.yaml)",
+      "Edit(harness/run_features.py)",
+      "Write(harness/run_features.py)",
+      "Edit(results/**)",
+      "Write(results/**)"
+    ],
+    "deny": [
+      "Bash(git push --force:*)",
+      "Read(**/.env)",
+      "Read(**/.env.*)",
+      "Read(**/*.pem)"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$CLAUDE_PROJECT_DIR/harness/hooks/run.sh\" session-start",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$CLAUDE_PROJECT_DIR/harness/hooks/run.sh\" post-edit",
+            "timeout": 90
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$CLAUDE_PROJECT_DIR/harness/hooks/run.sh\" stop",
+            "timeout": 300
+          }
+        ]
+      }
+    ]
+  }
+}

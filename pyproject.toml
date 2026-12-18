@@ -1,14 +1,93 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=64", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "harness-lm"
-version = "0.2.0"
-description = "HARNESS-LM: Edge-optimized RAG with knowledge distillation, ONNX INT8 inference, and offline FAISS + BM25 hybrid retrieval"
+version = "0.3.0"
+description = "HARNESS-LM: offline CPU-first RAG with a distilled INT8 ONNX retriever, FAISS + BM25 hybrid search and a 4-bit Phi-2 generator"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10,<3.13"
+license = { text = "MIT" }
+dependencies = [
+    "numpy>=1.24,<3",
+    "faiss-cpu>=1.8",
+    "onnxruntime>=1.17",
+    "tokenizers>=0.19",
+    "pydantic>=2.6,<3",
+    "pyyaml>=6.0",
+    "psutil>=5.9",
+]
+
+[project.optional-dependencies]
+# Cross-encoder re-ranking (sentence-transformers pulls torch + transformers).
+rerank = ["sentence-transformers>=3.0", "torch>=2.6", "transformers>=4.44"]
+# llama.cpp generation (Phi-2 / TinyLlama / Qwen-med GGUF). PyPI ships only an sdist; prebuilt CPU wheels:
+#   pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+#   (= harness_lm.config.LLAMA_CPP_WHEEL_INDEX)
+llm = ["llama-cpp-python>=0.3.0"]
+app = ["streamlit>=1.46,<2"]
+# Loopback FastAPI service (harness_lm.local_api); httpx is a dev/test dependency only (TestClient).
+api = ["fastapi>=0.110", "uvicorn>=0.29"]
+# Training / export / data download. torch>=2.6: transformers 5.x disables PyTorch on older builds.
+train = [
+    "torch>=2.6",
+    "transformers>=4.44",
+    "sentence-transformers>=3.0",
+    "huggingface_hub>=0.23",
+    "pandas>=2.0",
+    "pyarrow>=14",
+    "ir_datasets>=0.5.6",
+    "datasets>=2.19",
+    "matplotlib>=3.7",
+    "onnx>=1.15",
+    "tqdm>=4.65",
+]
+# QLoRA SFT of the Qwen-med generator (GPU machine). bitsandbytes only where a wheel exists (not macOS).
+qlora = [
+    "peft>=0.11",
+    "accelerate>=0.30",
+    "bitsandbytes>=0.43; sys_platform == 'linux' or sys_platform == 'win32'",
+]
+dev = ["pytest>=8", "ruff>=0.6", "httpx>=0.27"]
+all = ["harness-lm[rerank,llm,app,api,train,dev]"]
+
+[project.scripts]
+harness-lm = "harness_lm.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra --strict-markers"
+markers = [
+    "network: needs Hugging Face Hub access (downloads a model or dataset)",
+    "model: needs models/phi-2.Q4_K_M.gguf and llama-cpp-python",
+    "gpu: needs a CUDA device",
+    "data: needs downloaded data (data/medqa_raw/train.jsonl or the knowledge build)",
+    "api: needs the api extra (fastapi, uvicorn) and httpx (dev)",
+    "qlora: needs peft + accelerate (qlora extra; bitsandbytes not required on CPU)",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning:torch.*",
+    "ignore::DeprecationWarning:transformers.*",
+    "ignore::FutureWarning",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["docs/archive", "docs", ".venv", "outputs", "models", "data", "results"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+ignore = ["E501", "B008", "SIM108"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011"]
+"app.py" = ["E402"]
+"rag_pipeline.py" = ["E402"]
+"scripts/*" = ["E402"]
+"harness/*" = ["E402", "UP", "B905", "SIM105"]  # stdlib-only, must also run on Python 3.9

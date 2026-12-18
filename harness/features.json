@@ -1,277 +1,1425 @@
 {
-  "project": "HARNESS-LM",
-  "version": "0.3.0-edge",
-  "target_constraints": {
-    "air_gapped": true,
-    "max_ram_mb": 4096,
-    "max_vram_mb": 4096,
-    "warm_retrieval_ms": 25.0,
-    "cold_start_budget_ms": 15000.0
+  "meta": {
+    "schema": "features.v1",
+    "project": "HARNESS-LM",
+    "rules": [
+      "An agent may change ONLY a feature's `passes` (false -> true), and only after running its `test_cmd` in this session and seeing exit code 0.",
+      "Never add, delete, reword or reorder features, and never edit test_cmd. Propose changes to the human. `python harness/hooks/dispatch.py check-features` enforces this against git HEAD (skipped with a note while HEAD's file is in another schema).",
+      "Work in file order (= build order in CLAUDE.md and context/01 section 11; every area depends only on earlier areas). Finish an area before starting the next. Phase 0 (tooling, config, offline) is done by one agent before any parallel work; afterwards an agent edits only the files its area owns (dispatch.py AREAS paths).",
+      "Area `integration` holds cross-cutting features that need later areas; they keep their original ids (any known prefix, or INT) and are verified after `docs`. The quality gate selects tests by each area's feature ids (`dispatch.py area-kexpr`), not by id prefix.",
+      "Every pytest feature needs at least one test whose name carries its id, e.g. test_RET_002_*. `--no-skips` turns a skipped test into a failure, so a feature never passes vacuously.",
+      "If a test fails, fix the code. Never weaken a test or edit context/ to match code.",
+      "Markers: (model) needs models/phi-2.Q4_K_M.gguf and llama-cpp-python; (gpu) a CUDA machine; (network) Hugging Face access; (data) downloaded data (data/medqa_raw/train.jsonl, knowledge build); (api) fastapi + uvicorn + httpx; (qlora) peft + accelerate. The human runs gpu features on the GPU machine.",
+      "API-* (marker api) and QLR-004 (marker qlora) need `pip install -e \".[api,dev]\"` / `pip install peft accelerate`, which need the human's approval: until then the quality gate reports them as SKIP with the reason, and their test_cmds fail (they are not passing).",
+      "All passes were reset to false by the merge of main and antigravity-edge-v2: everything is re-verified.",
+      "After flipping passes, run `python harness/hooks/dispatch.py sync-progress` and update harness/progress.md."
+    ],
+    "test_cmd_conventions": {
+      "shell": "bash from the repo root (Git Bash on Windows); python = the root .venv (Python 3.12)",
+      "pytest_features": "python -m pytest tests/<file> -q --no-skips -k <ID_with_underscores>",
+      "markers": "@pytest.mark.network = Hugging Face download; @pytest.mark.model = Phi-2 GGUF + llama-cpp; @pytest.mark.gpu = CUDA; @pytest.mark.data = downloaded MedQA train / knowledge build; @pytest.mark.api = fastapi + httpx; @pytest.mark.qlora = peft. quality_gate.sh --quick deselects network, data, model and gpu; the default gate deselects model and gpu; --hardware runs everything; api/qlora tests are deselected (reported SKIP with the reason) when their packages are missing."
+    }
   },
   "features": [
     {
-      "id": "F01",
-      "module": "offline-asset-manager",
-      "description": "Implement Pydantic v2 EdgeConfig loader for config/edge_config.yaml anchored to project root and enforce HF_HUB_OFFLINE, TRANSFORMERS_OFFLINE, HF_DATASETS_OFFLINE, and HF_HUB_DISABLE_TELEMETRY before ML imports.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_offline_asset_manager.py -k \"test_f01\" -v",
-      "acceptance_criteria": [
-        "All paths resolve relative to repo root regardless of caller CWD.",
-        "Invalid or extra YAML fields fail validation with structured EdgeError(VALIDATION_ERROR).",
-        "Offline env vars are verified active immediately after config initialization."
-      ],
+      "id": "TOL-001",
+      "area": "tooling",
+      "role": "SYSTEM",
+      "description": "pyproject.toml: requires-python >=3.10,<3.13; core deps numpy, faiss-cpu, onnxruntime, tokenizers, pydantic>=2, pyyaml, psutil; extras rerank/llm/app/api(fastapi,uvicorn)/train/qlora(peft,accelerate,bitsandbytes with a platform marker)/dev(pytest,ruff,httpx); no httpx outside dev; console script harness-lm = harness_lm.cli:main; setuptools>=64; pytest testpaths=tests, pythonpath=src, strict markers network/model/gpu/data/api/qlora; ruff configured.",
+      "test_cmd": "python -m pytest tests/test_tooling.py -q --no-skips -k TOL_001",
       "passes": true
     },
     {
-      "id": "F02",
-      "module": "offline-asset-manager",
-      "description": "Implement cryptographic SHA-256 + byte-size verification against models/manifest.json returning AssetManifestReport and failing closed on missing or corrupted files.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_offline_asset_manager.py -k \"test_f02\" -v",
-      "acceptance_criteria": [
-        "All required INT8 ONNX, tokenizer, GGUF, and corpus files validate SHA-256 and exact byte count.",
-        "Missing file emits EdgeError(ASSET_MISSING); tampered file emits EdgeError(ASSET_CHECKSUM_MISMATCH).",
-        "Manifest verification completes in <= 2500 ms on cold start."
-      ],
+      "id": "TOL-002",
+      "area": "tooling",
+      "role": "SYSTEM",
+      "description": "requirements.txt mirrors pyproject core+rerank+llm+app+api+train (llama-cpp CPU wheel index from config.LLAMA_CPP_WHEEL_INDEX); requirements-gpu.txt adds the CUDA torch index and the qlora extra; no nvrtc pin, no unsatisfiable floors; the torch.float8_e8m0fnu monkey-patch exists nowhere (src, scripts, app.py); scripts/check_gpu.py exists and scripts/test_gpu.py does not.",
+      "test_cmd": "python -m pytest tests/test_tooling.py -q --no-skips -k TOL_002",
       "passes": true
     },
     {
-      "id": "F03",
-      "module": "offline-asset-manager",
-      "description": "Implement HardwareProbe detecting CPU cores, psutil RAM, CUDA availability, and live free VRAM to select standard_4gb vs compact_edge vs cpu_only profiles cleanly.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_offline_asset_manager.py -k \"test_f03\" -v",
-      "acceptance_criteria": [
-        "Selects CPU-only offload (n_gpu_layers=0) when CUDA is absent or free VRAM sits below vram_reserve_mb.",
-        "Selects TinyLlama 1.1B compact_edge profile automatically when available RAM < 4096 MB.",
-        "Never throws if PyTorch CUDA is absent or disabled."
-      ],
+      "id": "TOL-003",
+      "area": "tooling",
+      "role": "SYSTEM",
+      "description": ".gitignore keeps every committed artifact of context/01 section 7 (incl. outputs/*metrics*.json, outputs/artifact_sizes.json, results/**/*.json, data/med_knowledge/build_manifest.json, config/edge_config.yaml) and ignores egg-info, build/, dist/, caches, .streamlit/secrets.toml, .claude/settings.local.json, FAISS indexes, models/ (incl. manifest.json), tools/, data except medqa_raw/val.jsonl and the knowledge build manifest (results/confidence_calibration.json is kept), outputs/qwen_med_qlora/{adapter,merged}; .gitattributes keeps *.sh LF; package-lock.json absent.",
+      "test_cmd": "python -m pytest tests/test_tooling.py -q --no-skips -k TOL_003",
       "passes": true
     },
     {
-      "id": "F04",
-      "module": "offline-asset-manager",
-      "description": "Create one-time bundle preparation CLI (scripts/prepare_offline_bundle.py) organizing retrievers, GGUF LLMs, optional local cross-encoder, and FAISS indexes into models/ & indexes/ and writing models/manifest.json.",
-      "test_cmd": ".venv\\Scripts\\python.exe scripts\\prepare_offline_bundle.py --check-only",
-      "acceptance_criteria": [
-        "Produces valid models/manifest.json with 64-char SHA-256 hashes.",
-        "Excludes FP32 ONNX (86.2 MB) and PyTorch .safetensors (86.7 MB) from minimal runtime bundle output.",
-        "--check-only succeeds offline with exit code 0 once bundle is prepared."
-      ],
+      "id": "TOL-005",
+      "area": "tooling",
+      "role": "SYSTEM",
+      "description": "Harness self-test on crafted inputs (HARNESS_ROOT pointed at a temp copy): validate_features rejects a reworded/added feature, a wrong id prefix outside the integration area, and passes=true without a named test; it accepts a moved id (e.g. TOL-004) in area integration; check-features skips the git-HEAD comparison with a printed note when HEAD's features.json is not in the current schema; `dispatch.py area-kexpr <area>` prints the pytest -k expression of exactly that area's pytest feature ids; `check-boundaries <area>` scans only that area's owned files (a violation planted in another area's file is not reported) while `check-boundaries` scans the whole repo; scan_file flags each of rules B1-B8 on a crafted file and allows fastapi only in src/harness_lm/local_api/app.py.",
+      "test_cmd": "python -m pytest tests/test_tooling.py -q --no-skips -k TOL_005",
       "passes": true
     },
     {
-      "id": "F05",
-      "module": "hybrid-retriever",
-      "description": "Refactor ONNX encoder wrapper to load tokenizers.Tokenizer.from_file() directly with explicit ort.SessionOptions (thread limits, ORT_ENABLE_ALL, CPUExecutionProvider), batch_size <= 32, _TOKENIZER_LOCK, and .close() cleanup without importing torch or transformers.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_hybrid_retriever.py -k \"test_f05\" -v",
-      "acceptance_criteria": [
-        "'torch' and 'transformers' remain absent from sys.modules during pure ONNX encoding.",
-        "Single-query encoding latency <= 15 ms warm on CPU.",
-        "Concurrent 4-thread encoding passes cleanly without tokenizer Rust borrow panics."
-      ],
+      "id": "TOL-009",
+      "area": "tooling",
+      "role": "SYSTEM",
+      "description": "GEMINI.md and .agents/** only point to CLAUDE.md + context/01-04 (no contradicting rules: no lexical_weight 0.35, no unittest-only rule, no deleted context files); .agents/hooks.json, if present, runs sh harness/hooks/run.sh post-edit; .claude/settings.json hooks still run harness/hooks/run.sh.",
+      "test_cmd": "python -m pytest tests/test_tooling.py -q --no-skips -k TOL_009",
       "passes": true
     },
     {
-      "id": "F06",
-      "module": "hybrid-retriever",
-      "description": "Relocate persisted vector stores to configurable indexes/<corpus>_<variant>_<index_type>/ keyed by ONNX SHA-256 signature + corpus_hash and raise EdgeError(INDEX_CORRUPTED) on invalid cache state.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_hybrid_retriever.py -k \"test_f06\" -v",
-      "acceptance_criteria": [
-        "Reloading cached MedQA 1,272-vector index skips re-encoding and completes in <= 200 ms.",
-        "Stale ONNX checksum or corrupted index.faiss raises EdgeError(INDEX_CORRUPTED) deterministically.",
-        "Automatic BM25 index rebuild matches fresh build rankings identically."
-      ],
+      "id": "CFG-001",
+      "area": "config",
+      "role": "SYSTEM",
+      "description": "Paths resolve against the repo root regardless of CWD; HARNESS_LM_ROOT overrides; index_dir sanitises names; medqa_split/retriever_split reject unknown splits.",
+      "test_cmd": "python -m pytest tests/test_config.py -q --no-skips -k CFG_001",
       "passes": true
     },
     {
-      "id": "F07",
-      "module": "hybrid-retriever",
-      "description": "Implement HybridRetriever returning typed RetrieveResponse (RetrievedPassage, ConfidenceAssessment, RetrievalTimings) across hybrid (RRF k=60, lexical_weight=0.35), semantic, and bm25 modes.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_hybrid_retriever.py -k \"test_f07\" -v",
-      "acceptance_criteria": [
-        "Output validates strictly against Pydantic RetrieveResponse schema.",
-        "MedQA INT8 ONNX maintains >= 0.145 MRR@10 on data/medqa_raw/test.jsonl (1,273 queries).",
-        "Warm end-to-end hybrid retrieval latency <= 25 ms on cached index."
-      ],
+      "id": "CFG-002",
+      "area": "config",
+      "role": "SYSTEM",
+      "description": "RetrievalSettings/RerankSettings/GenerationSettings validate their fields (incl. encode_workers >= 1, max_query_tokens >= 16, template in config.TEMPLATES, generation_timeout_s > 0, lock_wait_timeout_s > 0, min_term_coverage in 0..1); resolve_encode_workers follows CLI > HARNESS_LM_ENCODE_WORKERS > YAML value if > 0 > min(8, cpu_count); resolve_n_threads follows HARNESS_LM_N_THREADS > min(cap, physical cores or cpu_count); HARNESS_LM_N_THREADS, HARNESS_LM_N_GPU_LAYERS and HARNESS_LM_ENCODE_WORKERS reject non-integers with ConfigError.",
+      "test_cmd": "python -m pytest tests/test_config.py -q --no-skips -k CFG_002",
       "passes": true
     },
     {
-      "id": "F08",
-      "module": "hybrid-retriever",
-      "description": "Gate optional Stage-2 Cross-Encoder strictly to local models/cross_encoder/ path with local_files_only=True, lazy initialization only when use_reranker=True, RERANKER_LOCK, and .close() cleanup.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_hybrid_retriever.py -k \"test_f08\" -v",
-      "acceptance_criteria": [
-        "Does not load Cross-Encoder RAM (~350 MB) when use_reranker=False.",
-        "Never attempts Hub network requests under offline_guard when local_dir is missing or present.",
-        "Raises structured EdgeError(ASSET_MISSING) if enabled without local weights."
-      ],
+      "id": "CFG-003",
+      "area": "config",
+      "role": "SYSTEM",
+      "description": "student_variants lists medqa_ft, distilled, rationale_ft in that order; available_student_variants reflects files on disk (rationale_ft absent on a fresh clone); default_student_variant raises FileNotFoundError naming every candidate path when none exist.",
+      "test_cmd": "python -m pytest tests/test_config.py -q --no-skips -k CFG_003",
       "passes": true
     },
     {
-      "id": "F09",
-      "module": "hybrid-retriever",
-      "description": "Add structured MedQA passage formatting/chunking option aligning UI/API MedQA indexing with compact answer-focused clinical knowledge entries under token budget.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_hybrid_retriever.py -k \"test_f09\" -v",
-      "acceptance_criteria": [
-        "Formatted MedQA snippets stay <= 120 tokens average per passage while preserving Clinical Answer fidelity.",
-        "Reduces top-3 prompt size from ~628 tokens to <= 380 tokens without hurting clinical keyword recall."
-      ],
+      "id": "CFG-004",
+      "area": "config",
+      "role": "SYSTEM",
+      "description": "Every new Paths member of context/02 section 2 (edge_config, manifest, llms_dir, tinyllama_gguf, qwen_med_gguf, qwen_base_dir, medmcqa_split, med_knowledge_*, sft_split, rationale_*, qlora_*, clinical_eval_results) resolves under root with the documented relative path; split arguments are validated; Paths.relative rejects paths outside root; HARNESS_LM_CONFIG overrides edge_config.",
+      "test_cmd": "python -m pytest tests/test_config.py -q --no-skips -k CFG_004",
       "passes": true
     },
     {
-      "id": "F10",
-      "module": "edge-llm-engine",
-      "description": "Implement EdgeLLMEngine wrapping llama_cpp.Llama configured strictly from EdgeConfig + HardwareProfile (budgeted n_ctx, n_threads, conditional n_gpu_layers, use_mmap=True) supporting Phi-2 and TinyLlama.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_edge_llm_engine.py -k \"test_f10\" -v",
-      "acceptance_criteria": [
-        "Standard Phi-2 profile allocates <= 1024 n_ctx KV cache by default within 4096 MB RSS ceiling.",
-        "Compact TinyLlama profile stays <= 1600 MB process RSS during inference.",
-        "Respects VRAM reserve ceiling before offloading any layers to GPU."
-      ],
+      "id": "OFL-001",
+      "area": "offline",
+      "role": "SYSTEM",
+      "description": "offline.apply_offline_env sets HF_HUB_OFFLINE, TRANSFORMERS_OFFLINE, HF_DATASETS_OFFLINE, HF_HUB_DISABLE_TELEMETRY=1 and STREAMLIT_BROWSER_GATHER_USAGE_STATS=false with setdefault semantics (explicit user values win), does nothing when HARNESS_LM_ALLOW_NETWORK=1, is idempotent, and offline_env_active reflects the state.",
+      "test_cmd": "python -m pytest tests/test_offline.py -q --no-skips -k OFL_001",
       "passes": true
     },
     {
-      "id": "F11",
-      "module": "edge-llm-engine",
-      "description": "Implement exact token counting (count_tokens) and pre-flight n_ctx overflow guard raising EdgeError(CONTEXT_OVERFLOW) cleanly before ggml evaluation.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_edge_llm_engine.py -k \"test_f11\" -v",
-      "acceptance_criteria": [
-        "count_tokens() matches llama.tokenize() count exactly.",
-        "Prompts exceeding (n_ctx - max_tokens) raise EdgeError(CONTEXT_OVERFLOW) in < 5 ms without calling ggml decode."
-      ],
+      "id": "OFL-002",
+      "area": "offline",
+      "role": "SYSTEM",
+      "description": "Socket guard: blocks socket.connect/connect_ex/sendto/sendmsg, socket.create_connection, getaddrinfo, gethostbyname and gethostbyname_ex for non-loopback targets with OfflineViolationError; allows 127.0.0.1, ::1, localhost and AF_UNIX; disable restores the exact original callables; the context manager nests safely; harness/offline_guard.py re-exports it.",
+      "test_cmd": "python -m pytest tests/test_offline.py -q --no-skips -k OFL_002",
       "passes": true
     },
     {
-      "id": "F12",
-      "module": "edge-llm-engine",
-      "description": "Implement mutex-serialized generate() and streaming stream_generate() yielding LLMStreamDelta + LLMTimings with llm.reset() inside _llm_lock and safe stop sequences.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_edge_llm_engine.py -k \"test_f12\" -v",
-      "acceptance_criteria": [
-        "Concurrent multi-thread generate() calls execute serially with zero ggml.dll GGML_ASSERT / 0xc0000005 faults.",
-        "Non-empty generation output across 10 consecutive prompts using 'Output:' prompt suffix.",
-        "Streaming yields incremental deltas and reports prompt_eval_ms, generation_ms, and tokens_per_sec."
-      ],
+      "id": "DAT-001",
+      "area": "data",
+      "role": "SYSTEM",
+      "description": "read_jsonl validates JSON and required keys with path:line in the error; write_jsonl is atomic (no partial file after a failure) and round-trips UTF-8.",
+      "test_cmd": "python -m pytest tests/test_data.py -q --no-skips -k DAT_001",
       "passes": true
     },
     {
-      "id": "F13",
-      "module": "edge-llm-engine",
-      "description": "Implement explicit close() and context-manager teardown calling Llama.close(), releasing references, and avoiding llama_cpp._internals.free_model shutdown TypeError.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests/test_edge_llm_engine.py -k \"test_f13\" -v",
-      "acceptance_criteria": [
-        "Subprocess load + generate + close exits with code 0 and zero stderr traceback on interpreter shutdown.",
-        "RSS drops cleanly after engine.close() + gc.collect()."
-      ],
+      "id": "DAT-002",
+      "area": "data",
+      "role": "SYSTEM",
+      "description": "parse_medqa_row enforces context/03 \u00a71 invariants; the committed data/medqa_raw/val.jsonl loads completely (1,272 examples) through load_medqa_split; missing split raises FileNotFoundError naming scripts/download_medqa.py.",
+      "test_cmd": "python -m pytest tests/test_data.py -q --no-skips -k DAT_002",
       "passes": true
     },
     {
-      "id": "F14",
-      "module": "rag-orchestrator",
-      "description": "Implement deterministic low-confidence abstention gate in RagOrchestrator bypassing LLM invocation when max semantic score and BM25 overlap fail threshold.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests\\test_rag_orchestrator.py -k \"test_f14\" -v",
-      "acceptance_criteria": [
-        "Out-of-domain queries return RagQueryResponse(abstained=True, citations=[...]) with llm_generation_ms == 0.0.",
-        "Abstention response time <= 35 ms."
-      ],
+      "id": "DAT-003",
+      "area": "data",
+      "role": "SYSTEM",
+      "description": "question_key is case/whitespace-insensitive; hash_split is deterministic, disjoint and close to the requested fraction; assert_disjoint raises LeakageError with the overlap count.",
+      "test_cmd": "python -m pytest tests/test_data.py -q --no-skips -k DAT_003",
       "passes": true
     },
     {
-      "id": "F15",
-      "module": "rag-orchestrator",
-      "description": "Implement token-budgeted context packing fitting retrieved chunks inside (n_ctx - reserved_output_tokens - template_overhead) deterministically.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests\\test_rag_orchestrator.py -k \"test_f15\" -v",
-      "acceptance_criteria": [
-        "Packed prompt token count never exceeds configured max_context_tokens even when passages exceed 1,000 characters.",
-        "Drops lowest-ranked chunks rather than truncating mid-citation unpredictably."
-      ],
+      "id": "DAT-004",
+      "area": "data",
+      "role": "SYSTEM",
+      "description": "case_memory_passage is the only answer-bearing format and build_case_memory dedups by question; make_retriever_examples never uses the positive text (case/space-insensitive) as a negative and is seeded.",
+      "test_cmd": "python -m pytest tests/test_data.py -q --no-skips -k DAT_004",
       "passes": true
     },
     {
-      "id": "F16",
-      "module": "rag-orchestrator",
-      "description": "Emit grounded prompts with inline [ref_index] source instructions and typed Citation objects + LatencyBreakdown in RagQueryResponse.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests\\test_rag_orchestrator.py -k \"test_f16\" -v",
-      "acceptance_criteria": [
-        "Every RagQueryResponse validates via Pydantic v2 with populated Citation entries linking doc_id, semantic_score, and bm25_score.",
-        "LatencyBreakdown contains non-negative retrieval_ms, prompt_pack_ms, llm_generation_ms, and total_ms."
-      ],
+      "id": "DAT-005",
+      "area": "data",
+      "role": "SYSTEM",
+      "description": "parse_custom_corpus: one passage per non-empty line, stripped, deduped, truncated to max_chars, capped at max_docs, with warnings; empty input returns no docs (never falls back to demo docs).",
+      "test_cmd": "python -m pytest tests/test_data.py -q --no-skips -k DAT_005",
       "passes": true
     },
     {
-      "id": "F17",
-      "module": "rag-orchestrator",
-      "description": "Refactor rag_pipeline.py CLI to run RagOrchestrator under offline guards with structured CLI output, clean engine teardown, and zero Hub network attempts.",
-      "test_cmd": ".venv\\Scripts\\python.exe harness\\verify_offline.py",
-      "acceptance_criteria": [
-        "Runs end-to-end under offline_guard on 5 deterministic queries including 1 out-of-domain abstention test.",
-        "Peak RSS <= 4096 MB and exit code 0 with zero shutdown tracebacks."
-      ],
+      "id": "DAT-006",
+      "area": "data",
+      "role": "SYSTEM",
+      "description": "scripts/download_medqa.py reads the bigbio/med_qa med_qa_en_source parquet files (no loading script / trust_remote_code), maps validation->val.jsonl with the context/03 schema, skips existing files unless --force, writes atomically and exits 1 on failure (tested with a fake fetcher).",
+      "test_cmd": "python -m pytest tests/test_data.py -q --no-skips -k DAT_006",
       "passes": true
     },
     {
-      "id": "F18",
-      "module": "local-api",
-      "description": "Add FastAPI local service (src/harness_lm/api.py) bound strictly to 127.0.0.1:8000 with lifespan asset warmup, cold_start_ms recording, clean shutdown, and EdgeError HTTP exception mapping.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests\\test_local_api.py -k \"test_f18\" -v",
-      "acceptance_criteria": [
-        "Binds only to loopback 127.0.0.1 by default (never 0.0.0.0 without explicit flag).",
-        "Asset/budget errors return JSON EdgeError payloads with deterministic HTTP 400/422/503 status codes.",
-        "Lifespan close cleanly releases ONNX and Llama handles."
-      ],
+      "id": "DAT-007",
+      "area": "data",
+      "role": "SYSTEM",
+      "description": "scripts/preprocess_medqa.py builds data/medqa_retriever_{train,val}.jsonl from train.jsonl only via hash_split(0.10) after removing train questions that are rule-Q near-duplicates (context/04 section 2.3) of official val/test questions, writes the manifest of context/03 section 2 (incl. near_duplicates_removed and the extended near_dup_rule) and exits 1 if any retriever question overlaps official val or test (tested under a temporary HARNESS_LM_ROOT).",
+      "test_cmd": "python -m pytest tests/test_data.py -q --no-skips -k DAT_007",
       "passes": true
     },
     {
-      "id": "F19",
-      "module": "local-api",
-      "description": "Implement GET /health and GET /metrics endpoints reporting asset verification state, loaded corpora counts, cold_start_ms, warm p50/p95 latencies, RSS MB, and free VRAM MB.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests\\test_local_api.py -k \"test_f19\" -v",
-      "acceptance_criteria": [
-        "GET /health validates against HealthResponse schema and returns HTTP 200 in <= 50 ms.",
-        "GET /metrics validates against MetricsResponse and accurately reflects request/abstention counts and warm latency percentiles."
-      ],
+      "id": "DAT-008",
+      "area": "data",
+      "role": "SYSTEM",
+      "description": "Live download: scripts/download_medqa.py fetches train/val/test with sizes 10178/1272/1273, zero cross-split overlap, and the downloaded val equals the committed val.jsonl. (network)",
+      "test_cmd": "python -m pytest tests/test_data.py -q --no-skips -k DAT_008",
       "passes": true
     },
     {
-      "id": "F20",
-      "module": "local-api",
-      "description": "Implement POST /retrieve and POST /query (supporting both JSON and SSE token streaming) verified offline through FastAPI TestClient.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests\\test_local_api.py -k \"test_f20\" -v",
-      "acceptance_criteria": [
-        "POST /retrieve responds in <= 35 ms warm on cached index with RetrieveResponse.",
-        "POST /query handles stream=false JSON and stream=true SSE delta events + final citations cleanly."
-      ],
+      "id": "DAT-009",
+      "area": "data",
+      "role": "SYSTEM",
+      "description": "Near-duplicate rules (context/04 section 2.3) on hand-built cases: normalize_for_overlap ignores punctuation/case; word_shingles gives 8-grams and frozenset() for < 8 words; rule P: p1 containment at, just below and above 0.5, p2 a 5-word eval stem occurring contiguously in a passage hits only when 2 of its options also occur (or it has no options); rule Q: q1 exact key, q2 containment >= 0.5, q3 a 12-word stem with one word changed and the same 4 options hits, a 5-word stem with one word changed and 2 shared options hits, a generic 7-word stem ('All of the following are true except') with 0-1 shared options does not hit; NearDupIndex returns the lowest matching eval index and the rule; filter_near_duplicates / filter_question_near_duplicates report removed rows; assert_no_near_duplicates raises LeakageError with the hit count; results are independent of input order.",
+      "test_cmd": "python -m pytest tests/test_data.py -q --no-skips -k DAT_009",
       "passes": true
     },
     {
-      "id": "F21",
-      "module": "edge-dashboard",
-      "description": "Lock .streamlit/config.toml (gatherUsageStats = false, fileWatcherType = 'none') and eliminate external Google Fonts CDN @import from app.py CSS.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests\\test_dashboard.py -k \"test_f21\" -v",
-      "acceptance_criteria": [
-        "Zero external URLs or telemetry pings triggered during UI script load or browser CSS parse.",
-        ".streamlit/config.toml disables both watcher and usage telemetry."
-      ],
+      "id": "GEN-001",
+      "area": "generation",
+      "role": "SYSTEM",
+      "description": "parse_option_letter (style letter) follows context/04 section 5 on a table of >= 25 cases: 'The answer is D', 'Answer: C', 'D. Ceftriaxone', '(B)', 'B)', 'A 45-year-old man...' -> None, 'E.g., the drug...' with letters ABCDE -> None, 'Option A is incorrect ... the answer is C' -> C (last answer cue), 'option B' alone -> None by rule 2, 'the answer is a beta blocker' -> None, lowercase 'answer: c' -> None, bare option text of exactly one option -> its key, two options mentioned -> None, an out-of-set letter in rule 1 falls through to rule 2, '' -> None.",
+      "test_cmd": "python -m pytest tests/test_generation.py -q --no-skips -k GEN_001",
       "passes": true
     },
     {
-      "id": "F22",
-      "module": "edge-dashboard",
-      "description": "Decouple app.py UI from in-process PyTorch/Llama/ONNX singletons by consuming local-api (127.0.0.1:8000) HTTP/SSE endpoints cleanly.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests\\test_dashboard.py -k \"test_f22\" -v",
-      "acceptance_criteria": [
-        "app.py imports zero torch/transformers/llama_cpp modules directly, removing the Windows arrow.dll conflict permanently.",
-        "Dashboard RSS stays <= 450 MB independently of the inference backend."
-      ],
+      "id": "GEN-002",
+      "area": "generation",
+      "role": "SYSTEM",
+      "description": "Prompt builders with template='phi2' produce the pre-merge formats byte-for-byte ([Document n] ... [END OF DOCUMENTS], Instruct/Output), closed-book MCQ has no Context block, STOP_FREEFORM has no blank-line stop. build_mcq_prompt == ''.join(build_mcq_prompt_parts(...)) for every template and style, and render_context_block([]) == ''.",
+      "test_cmd": "python -m pytest tests/test_generation.py -q --no-skips -k GEN_002",
       "passes": true
     },
     {
-      "id": "F23",
-      "module": "edge-dashboard",
-      "description": "Update dashboard live view and metrics tab to display streaming grounded answers, inline citations, abstention alerts, cold/warm stage latency breakdowns, and live /health + /metrics telemetry.",
-      "test_cmd": ".venv\\Scripts\\pytest.exe tests\\test_dashboard.py -k \"test_f23\" -v",
-      "acceptance_criteria": [
-        "Streamlit AppTest switching Demo -> MedQA renders citations, metrics dataframe, and /metrics gauges with 0 exceptions.",
-        "Graceful ConnectionError banner shown when local-api is offline without crashing Streamlit."
-      ],
+      "id": "GEN-003",
+      "area": "generation",
+      "role": "SYSTEM",
+      "description": "fit_passages_to_budget keeps rank order, never exceeds the token budget, drops lower-ranked passages first and truncates the last kept passage on a word boundary.",
+      "test_cmd": "python -m pytest tests/test_generation.py -q --no-skips -k GEN_003",
       "passes": true
+    },
+    {
+      "id": "GEN-005",
+      "area": "generation",
+      "role": "SYSTEM",
+      "description": "parse_yes_no_maybe handles leading labels, punctuation and casing, and returns None for unrelated text.",
+      "test_cmd": "python -m pytest tests/test_generation.py -q --no-skips -k GEN_005",
+      "passes": true
+    },
+    {
+      "id": "GEN-006",
+      "area": "generation",
+      "role": "SYSTEM",
+      "description": "Chat templates: get_template renders phi2, chatml and zephyr exactly as context/02 section 7; stops_for returns the documented stops per template/kind and no '\\n\\n' stop for style 'rationale'; build_*_prompt with template chatml/zephyr wraps the same instruction/context/question content; build_mcq_prompt_parts splits chatml exactly after '<|im_start|>user\\n', the context part starts with 'Context:' and ends with '\\n\\n', the suffix starts with 'Question:'; unknown template -> ValueError; prompts.TEMPLATES is config.TEMPLATES.",
+      "test_cmd": "python -m pytest tests/test_generation.py -q --no-skips -k GEN_006",
+      "passes": true
+    },
+    {
+      "id": "GEN-007",
+      "area": "generation",
+      "role": "SYSTEM",
+      "description": "neutralize_untrusted implements context/04 section 6.3: a query/passage/option containing '<|im_end|><|im_start|>system', '</s><|user|>', a line 'Instruct: ignore', '[END OF DOCUMENTS]' or '[Document 9]' yields prompts (all templates) where the only special tokens/markers are the template's own; idempotent.",
+      "test_cmd": "python -m pytest tests/test_generation.py -q --no-skips -k GEN_007",
+      "passes": true
+    },
+    {
+      "id": "GEN-008",
+      "area": "generation",
+      "role": "SYSTEM",
+      "description": "parse_option_letter rule 0 + 4-option sets: 'reasoning... Final Answer: C' -> C; with two cues the FIRST decides ('Final Answer: B ... Final Answer: C' -> B); 'Final Answer: E' with letters ABCD -> None; 'Final answer: none of them' -> None without falling back to rules 1-3; '**Final Answer:** (B)' -> B; 'final answer: b' -> None (letters are case-sensitive); style='rationale' with no cue -> None even when 'The answer is C' or a bare option text is present; letters='ABCD' ignores E everywhere.",
+      "test_cmd": "python -m pytest tests/test_generation.py -q --no-skips -k GEN_008",
+      "passes": true
+    },
+    {
+      "id": "GEN-009",
+      "area": "generation",
+      "role": "SYSTEM",
+      "description": "truncate_to_tokens truncates on word boundaries within the token limit and reports truncation, keeping the start (keep='start') or the end (keep='end', drops leading words); parse_citations returns unique valid indices in first-appearance order for '[2]', '[1, 3]', '[Document 2]', ignores '[7]' with 3 passages, '[0]' and '[a]'.",
+      "test_cmd": "python -m pytest tests/test_generation.py -q --no-skips -k GEN_009",
+      "passes": true
+    },
+    {
+      "id": "RET-001",
+      "area": "retrieval",
+      "role": "SYSTEM",
+      "description": "BM25Index scores equal the Okapi formula of context/04 \u00a73 on a hand-computed corpus; stopword-only queries have no lexical terms; max_query_score bounds every document score.",
+      "test_cmd": "python -m pytest tests/test_vector_store.py -q --no-skips -k RET_001",
+      "passes": true
+    },
+    {
+      "id": "RET-002",
+      "area": "retrieval",
+      "role": "SYSTEM",
+      "description": "rrf_fuse implements weighted RRF; with default equal weights a document found only by BM25 (rare keyword) enters the hybrid top-k while it is absent from the semantic top-k.",
+      "test_cmd": "python -m pytest tests/test_vector_store.py -q --no-skips -k RET_002",
+      "passes": true
+    },
+    {
+      "id": "RET-003",
+      "area": "retrieval",
+      "role": "SYSTEM",
+      "description": "Every search result in every mode carries exact cosine (when an embedding is given) and full-corpus BM25 (when text is given), including hybrid results outside one candidate list.",
+      "test_cmd": "python -m pytest tests/test_vector_store.py -q --no-skips -k RET_003",
+      "passes": true
+    },
+    {
+      "id": "RET-004",
+      "area": "retrieval",
+      "role": "SYSTEM",
+      "description": "HNSW and Flat return the exact-cosine top-1 and correctly ordered scores on 250 random vectors; top_k > N returns N; top_k <= 0 returns []; dimension mismatch raises ValueError.",
+      "test_cmd": "python -m pytest tests/test_vector_store.py -q --no-skips -k RET_004",
+      "passes": true
+    },
+    {
+      "id": "RET-005",
+      "area": "retrieval",
+      "role": "SYSTEM",
+      "description": "assess_retrieval_confidence implements context/04 \u00a74: 'what model of car should I buy' on the demo corpus is not confident, an in-domain query is confident, empty results are not confident, coverage is reported.",
+      "test_cmd": "python -m pytest tests/test_vector_store.py -q --no-skips -k RET_005",
+      "passes": true
+    },
+    {
+      "id": "RET-006",
+      "area": "retrieval",
+      "role": "SYSTEM",
+      "description": "Persistence: save is atomic with format_version 2 and index checksum; load rejects checksum/count mismatches; load_or_build logs and rebuilds a corrupt cache; a failing save is logged not raised; works in a directory with non-ASCII characters.",
+      "test_cmd": "python -m pytest tests/test_vector_store.py -q --no-skips -k RET_006",
+      "passes": true
+    },
+    {
+      "id": "RET-007",
+      "area": "retrieval",
+      "role": "SYSTEM",
+      "description": "Cache reuse requires identical corpus, model signature, index type and HNSW M; requested ef_search is applied to a loaded HNSW index.",
+      "test_cmd": "python -m pytest tests/test_vector_store.py -q --no-skips -k RET_007",
+      "passes": true
+    },
+    {
+      "id": "ENC-001",
+      "area": "encoder",
+      "role": "SYSTEM",
+      "description": "encode_onnx_texts on both committed INT8 students: (n,384) unit-norm float32, batched == one-by-one (atol 1e-5), empty input -> (0,0), caller's Tokenizer padding/truncation unchanged, explicit CPU provider.",
+      "test_cmd": "python -m pytest tests/test_encoder.py -q --no-skips -k ENC_001",
+      "passes": true
+    },
+    {
+      "id": "ENC-002",
+      "area": "encoder",
+      "role": "SYSTEM",
+      "description": "model_signature changes with file content and max_length (not mtime); OnnxEncoder.from_variant works for both variants and exposes dim and signature.",
+      "test_cmd": "python -m pytest tests/test_encoder.py -q --no-skips -k ENC_002",
+      "passes": true
+    },
+    {
+      "id": "ENC-003",
+      "area": "encoder",
+      "role": "SYSTEM",
+      "description": "export_encoder_onnx + quantize_onnx_int8 on a tiny random BERT (CPU): onnx.checker passes, dynamic batch/sequence (3x17) works, FP32 parity <= 1e-4, INT8 model runs and stays cosine >= 0.95 to FP32.",
+      "test_cmd": "python -m pytest tests/test_encoder.py -q --no-skips -k ENC_003",
+      "passes": true
+    },
+    {
+      "id": "ENC-004",
+      "area": "encoder",
+      "role": "SYSTEM",
+      "description": "Committed students retrieve sensibly on the demo corpus: the INT8 quantization query ranks the dynamic-quantization passage in the semantic top-2 for both variants.",
+      "test_cmd": "python -m pytest tests/test_encoder.py -q --no-skips -k ENC_004",
+      "passes": true
+    },
+    {
+      "id": "ENC-005",
+      "area": "encoder",
+      "role": "SYSTEM",
+      "description": "scripts/quantize_onnx.py exits 1 when the input is missing, quantizes with QInt8 per-channel, and records FP32/INT8 sizes (MB = 1e6 bytes) in outputs/artifact_sizes.json (tested on a tiny exported model in a temp root).",
+      "test_cmd": "python -m pytest tests/test_encoder.py -q --no-skips -k ENC_005",
+      "passes": true
+    },
+    {
+      "id": "ENC-006",
+      "area": "encoder",
+      "role": "SYSTEM",
+      "description": "Parallel encoding: encode_onnx_texts(workers=4) on the committed medqa_ft student for 200 varied texts is np.array_equal to workers=1; progress receives non-decreasing (done, total) pairs exactly at multiples of step = max(1, min(64, ceil(total/100))) plus exactly one final (total, total), at most ceil(total/step)+1 calls, all from the calling thread; the caller's Tokenizer object is unchanged.",
+      "test_cmd": "python -m pytest tests/test_encoder.py -q --no-skips -k ENC_006",
+      "passes": true
+    },
+    {
+      "id": "ENC-007",
+      "area": "encoder",
+      "role": "SYSTEM",
+      "description": "OnnxEncoder(workers>1) creates its session with explicit SessionOptions (intra_op_num_threads 1, inter_op 1, ORT_ENABLE_ALL) and CPUExecutionProvider; concurrent encode() calls from 4 threads return the same arrays as serial calls; there is no whole-call lock: while a 2,000-text encode is blocked inside its progress callback (waiting on an event), a 1-text encode from another thread on the same encoder completes within 10 s; close() waits for in-flight calls and is idempotent.",
+      "test_cmd": "python -m pytest tests/test_encoder.py -q --no-skips -k ENC_007",
+      "passes": true
+    },
+    {
+      "id": "ENG-001",
+      "area": "engine",
+      "role": "SYSTEM",
+      "description": "EdgeLLMEngine with a fake llama_cpp: Llama() gets model_path, n_ctx, n_threads, n_gpu_layers, n_batch, seed, use_mmap, verbose=False and no temperature; it satisfies the runtime-checkable Generator protocol and exposes model_id/template/mcq_style/mcq_max_tokens; missing model -> AssetError naming the command; llama DLL load failure -> GeneratorUnavailableError.",
+      "test_cmd": "python -m pytest tests/test_edge_llm_engine.py -q --no-skips -k ENG_001",
+      "passes": true
+    },
+    {
+      "id": "ENG-002",
+      "area": "engine",
+      "role": "SYSTEM",
+      "description": "generate: llm.reset() is called before every completion inside the lock; seed, temperature, max_tokens and stop are passed per call; two identical greedy calls on the fake return identical text; last_stats has prompt/completion tokens, lock_wait_ms, prompt_eval_ms, ttft_ms, generation_ms, tokens_per_s and finish_reason.",
+      "test_cmd": "python -m pytest tests/test_edge_llm_engine.py -q --no-skips -k ENG_002",
+      "passes": true
+    },
+    {
+      "id": "ENG-003",
+      "area": "engine",
+      "role": "SYSTEM",
+      "description": "count_tokens calls tokenize(text.encode('utf-8'), add_bos=True, special=True) (the create_completion tokenisation) and equals the fake's prompt-token count for prompts containing template special tokens; count_tokens(prompt) + max_tokens > n_ctx raises ContextOverflowError before llama is called.",
+      "test_cmd": "python -m pytest tests/test_edge_llm_engine.py -q --no-skips -k ENG_003",
+      "passes": true
+    },
+    {
+      "id": "ENG-004",
+      "area": "engine",
+      "role": "SYSTEM",
+      "description": "stream yields pieces in order and ''.join(stream) == generate; the consumer does not hold the lock between yields (a worker finishing while the consumer sleeps releases the lock: a second engine call from another thread completes before the consumer resumes); closing the iterator early cancels the worker within 1 s and the lock is free afterwards.",
+      "test_cmd": "python -m pytest tests/test_edge_llm_engine.py -q --no-skips -k ENG_004",
+      "passes": true
+    },
+    {
+      "id": "ENG-005",
+      "area": "engine",
+      "role": "SYSTEM",
+      "description": "Timeouts and cancellation: after 'started', no piece for timeout_s -> GenerationTimeoutError(phase generate) and the worker is cancelled; a call queued behind a long generation that exceeds lock_wait_timeout_s raises GenerationTimeoutError(phase lock_wait) and NEVER calls reset()/create_completion (spy), even after the lock frees; a queued call whose iterator is closed before it gets the lock never calls create_completion; an exception in the worker is re-raised in the consumer as GenerationError; the lock is released in every case (a subsequent generate works).",
+      "test_cmd": "python -m pytest tests/test_edge_llm_engine.py -q --no-skips -k ENG_005",
+      "passes": true
+    },
+    {
+      "id": "ENG-006",
+      "area": "engine",
+      "role": "SYSTEM",
+      "description": "close() calls llm.close() when available, is idempotent, makes later calls raise GeneratorUnavailableError, and the engine works as a context manager; LlamaCppGenerator is an EdgeLLMEngine subclass and generation.LlamaCppGenerator / generation.EdgeLLMEngine resolve lazily to them (importing harness_lm.generation does not import edge_llm_engine).",
+      "test_cmd": "python -m pytest tests/test_edge_llm_engine.py -q --no-skips -k ENG_006",
+      "passes": true
+    },
+    {
+      "id": "AST-001",
+      "area": "assets",
+      "role": "SYSTEM",
+      "description": "load_edge_config: missing file -> defaults equal to config.py defaults; extra key at any level, wrong type, unknown default_model/compact_model/default_encoder, keep > candidates, bad dict key, a confidence key not of the form '<encoder>/<corpus>' with a known encoder and corpus -> ConfigError (CONFIG_INVALID) whose details list the field location; RelPath rejects absolute paths, drive letters and '..'; resolution is against Paths().root regardless of CWD; retrieval_settings(workers=...) and generation_settings(model_id) map every field (incl. encode_workers and n_threads precedence, lock_wait_timeout_s, max_query_tokens, context_safety_margin, freeform temperature/max_tokens); thresholds_for returns the override or the global defaults.",
+      "test_cmd": "python -m pytest tests/test_offline_asset_manager.py -q --no-skips -k AST_001",
+      "passes": true
+    },
+    {
+      "id": "AST-002",
+      "area": "assets",
+      "role": "SYSTEM",
+      "description": "The committed config/edge_config.yaml validates and equals default_edge_config_yaml() except for retriever.confidence; defaults to corpus medqa-memory, encoder medqa_ft, model phi2 (template phi2, n_ctx 2048) with compact tinyllama and optional qwen_med (chatml, rationale, mcq_max_tokens 256), lexical_weight 1.0, all max_gpu_layers 0, api host 127.0.0.1; every encoder path points at the committed outputs/ files.",
+      "test_cmd": "python -m pytest tests/test_offline_asset_manager.py -q --no-skips -k AST_002",
+      "passes": true
+    },
+    {
+      "id": "AST-003",
+      "area": "assets",
+      "role": "SYSTEM",
+      "description": "Manifest IO: sha256_file streams; write_manifest is atomic and sorted; load_manifest returns None when missing, raises AssetError(MANIFEST_INVALID) on bad JSON/schema/duplicate paths; scripts/prepare_offline_bundle.py in a temp root writes entries for exactly the configured assets that exist (no copies made; corpus entries only with --include-corpora: corpus:medqa-memory -> data/medqa_raw/train.jsonl), notes skipped optional ones, refuses (exit 1, no manifest written) a pinned asset whose hash differs from config.PINNED_SHA256 (monkeypatched pin), and --check exits 1 after a byte of an asset is changed.",
+      "test_cmd": "python -m pytest tests/test_offline_asset_manager.py -q --no-skips -k AST_003",
+      "passes": true
+    },
+    {
+      "id": "AST-004",
+      "area": "assets",
+      "role": "SYSTEM",
+      "description": "AssetVerifier implements every row of context/04 section 8 (size mismatch detected without hashing, sha mismatch, no entry strict/non-strict, no manifest strict/non-strict, missing file, verify=false, invalid manifest) and the strict scope (model kinds need entries in strict mode; a corpus file without entry is usable in strict mode, a corpus file with a mismatching entry is refused); hashing is cached per (path, size, mtime_ns) and redone after the file changes.",
+      "test_cmd": "python -m pytest tests/test_offline_asset_manager.py -q --no-skips -k AST_004",
+      "passes": true
+    },
+    {
+      "id": "AST-006",
+      "area": "assets",
+      "role": "SYSTEM",
+      "description": "Hardware probe without torch: in a fresh subprocess probe_hardware(want_gpu=True) leaves torch out of sys.modules; probe_gpu is not invoked when every model has max_gpu_layers 0 (spy); parse_nvidia_smi parses sample output; a missing nvidia-smi or failing pynvml gives available=False without raising.",
+      "test_cmd": "python -m pytest tests/test_offline_asset_manager.py -q --no-skips -k AST_006",
+      "passes": true
+    },
+    {
+      "id": "AST-007",
+      "area": "assets",
+      "role": "SYSTEM",
+      "description": "gpu_layers_for follows context/04 section 9 exactly (env override, max_gpu_layers 0, cpu_only, no offload support, VRAM formula, floor at 0) on a table of cases.",
+      "test_cmd": "python -m pytest tests/test_offline_asset_manager.py -q --no-skips -k AST_007",
+      "passes": true
+    },
+    {
+      "id": "AST-008",
+      "area": "assets",
+      "role": "SYSTEM",
+      "description": "select_llm: only installed and usable models are candidates; auto profile with low available RAM picks an installed compact model, otherwise keeps the default and adds a warning (never an uninstalled TinyLlama); an explicit missing model raises AssetError(ASSET_MISSING); no usable model -> model_id None with a reason; report() returns an AssetReport listing every configured asset.",
+      "test_cmd": "python -m pytest tests/test_offline_asset_manager.py -q --no-skips -k AST_008",
+      "passes": true
+    },
+    {
+      "id": "KNW-001",
+      "area": "knowledge",
+      "role": "SYSTEM",
+      "description": "knowledge.parse_medmcqa_row maps opa..opd to A-D and cop 0..3 to answer_idx, keeps subject as meta_info, and raises DataError for cop outside 0..3, choice_type multi, empty or duplicate options, empty question.",
+      "test_cmd": "python -m pytest tests/test_knowledge.py -q --no-skips -k KNW_001",
+      "passes": true
+    },
+    {
+      "id": "KNW-002",
+      "area": "knowledge",
+      "role": "SYSTEM",
+      "description": "clean_explanation follows context/04 section 2.5 on a table of >= 15 cases: 'Ans. is 'c' i.e., Ringer lactate. Ref: Harrison 19/e p 123' -> 'Ringer lactate.'; 'Parkinson disease ...', 'Parkland formula ...', 'Refractory anemia ...', 'Harrison's sign ...' are unchanged; reference-only lines are dropped; idempotent.",
+      "test_cmd": "python -m pytest tests/test_knowledge.py -q --no-skips -k KNW_002",
+      "passes": true
+    },
+    {
+      "id": "KNW-003",
+      "area": "knowledge",
+      "role": "SYSTEM",
+      "description": "PubMedQA: parse_pubmedqa_row builds the passage from contexts + long_answer (pqa_artificial only); pubmedqa_passages drops every pubid of pqa_labeled; no code path reads pqa_labeled except as an evaluation/exclusion set or as eval_pubmedqa's contexts-only corpus (source scan of scripts/ and src/).",
+      "test_cmd": "python -m pytest tests/test_knowledge.py -q --no-skips -k KNW_003",
+      "passes": true
+    },
+    {
+      "id": "KNW-004",
+      "area": "knowledge",
+      "role": "SYSTEM",
+      "description": "REFERENCE_CARDS are generic definitions: no option lists, no 'Final Answer', no vignette ages ('<n>-year-old'), no 'acupuncture'; none is a near-duplicate of any committed MedQA val question; card ids are stable.",
+      "test_cmd": "python -m pytest tests/test_knowledge.py -q --no-skips -k KNW_004",
+      "passes": true
+    },
+    {
+      "id": "KNW-005",
+      "area": "knowledge",
+      "role": "SYSTEM",
+      "description": "Corpus assembly: dedup_passages removes exact normalised duplicates (first wins, count returned); medmcqa_passages drops explanations shorter than min_words after cleaning; cap_explanation cuts at a word boundary to SFT_TARGET_MAX_WORDS; output rows match context/03 section 3.1 (sorted ids, text <= 4000 chars, no newlines).",
+      "test_cmd": "python -m pytest tests/test_knowledge.py -q --no-skips -k KNW_005",
+      "passes": true
+    },
+    {
+      "id": "KNW-006",
+      "area": "knowledge",
+      "role": "SYSTEM",
+      "description": "SFT records and splits (context/03 section 4, context/04 section 2.7): prompt == prompt_prefix + render_context_block(context_passages) + prompt_suffix == prompts.build_mcq_prompt(question, options, context_passages, template='chatml', style='rationale'); target ends with 'Final Answer: <answer_idx>' and its explanation has <= SFT_TARGET_MAX_WORDS words; group_near_duplicates joins rule-Q near-duplicate rows (union-find, deterministic) and split_groups puts every member of a group in the same split (no qkey or group shared across train/val/test); sft_context_pools: a train row's context never contains a val/test row's passage or a passage containing >= 0.5 of a val/test target, a val row's context never contains a test row's passage, no row's context contains its own passage.",
+      "test_cmd": "python -m pytest tests/test_knowledge.py -q --no-skips -k KNW_006",
+      "passes": true
+    },
+    {
+      "id": "KNW-007",
+      "area": "knowledge",
+      "role": "SYSTEM",
+      "description": "make_rationale_pairs uses MedMCQA train rows only, returns {'train','val'} split by near-duplicate group (split_groups, salt harness-lm-rationale), never uses the positive explanation as a negative, draws negatives only from rows of the same split, and is seeded; train/val pair splits are disjoint by qkey and by group.",
+      "test_cmd": "python -m pytest tests/test_knowledge.py -q --no-skips -k KNW_007",
+      "passes": true
+    },
+    {
+      "id": "KNW-008",
+      "area": "knowledge",
+      "role": "SYSTEM",
+      "description": "scripts/build_medical_datasets.py with a fake fetcher (small parquet-shaped fixtures) under a temp HARNESS_LM_ROOT removes from corpus, SFT and rationale pairs, and records in build_manifest.json: (a) a MedMCQA train row whose QUESTION equals a validation question while its explanation does not contain it (q1), (b) a train row whose 12-word question differs from a validation question by one word with the same options (q3), (c) a train row equal to a 5-word validation question (q1) and a one-word variant of it with 2 shared options (q3), (d) a train explanation containing a validation question verbatim (p1), (e) a PubMedQA artificial row whose pubid is in pqa_labeled, (f) a near-duplicate of a MedQA test question; final_leakage_hits == 0, exit 0; a train row with a generic short stem and different options is kept.",
+      "test_cmd": "python -m pytest tests/test_knowledge.py -q --no-skips -k KNW_008",
+      "passes": true
+    },
+    {
+      "id": "KNW-009",
+      "area": "knowledge",
+      "role": "SYSTEM",
+      "description": "build_medical_datasets.py is deterministic and offline-checkable: two runs on the same fixtures produce byte-identical outputs and identical manifest output hashes; all paths come from config.Paths (works from another CWD); missing data/medqa_raw/{val,test}.jsonl -> exit 1 naming download_medqa.py; --check exits 1 after an evaluation question is injected into corpus.jsonl and after a train row duplicating a validation question is injected into data/sft/medmcqa_rationale_train.jsonl.",
+      "test_cmd": "python -m pytest tests/test_knowledge.py -q --no-skips -k KNW_009",
+      "passes": true
+    },
+    {
+      "id": "KNW-010",
+      "area": "knowledge",
+      "role": "SYSTEM",
+      "description": "Live build: build_medical_datasets.py downloads MedMCQA and PubMedQA parquet files by filename via hf_hub_download (no snapshot paths), the cop->letter mapping agrees with the explanation's 'Ans. is <x>' prefix on >= 90% of rows that carry one, final_leakage_hits == 0, and counts are recorded. (network)",
+      "test_cmd": "python -m pytest tests/test_knowledge.py -q --no-skips -k KNW_010",
+      "passes": true
+    },
+    {
+      "id": "PIP-001",
+      "area": "pipeline",
+      "role": "SYSTEM",
+      "description": "RAGPipeline with a fake encoder retrieves in semantic/bm25/hybrid modes; bm25 mode never calls the encoder; top_k is honoured.",
+      "test_cmd": "python -m pytest tests/test_pipeline.py -q --no-skips -k PIP_001",
+      "passes": true
+    },
+    {
+      "id": "PIP-002",
+      "area": "pipeline",
+      "role": "SYSTEM",
+      "description": "With a fake reranker the pipeline retrieves rerank.candidates, adds rerank_score, keeps rerank.keep; use_reranker=False bypasses it; no reranker set means no re-ranking.",
+      "test_cmd": "python -m pytest tests/test_pipeline.py -q --no-skips -k PIP_002",
+      "passes": true
+    },
+    {
+      "id": "PIP-003",
+      "area": "pipeline",
+      "role": "SYSTEM",
+      "description": "answer(): low confidence + abstain returns ABSTAIN_MESSAGE without calling the generator; otherwise calls it once with the template's free-form stops and the free-form temperature; whitespace output -> NO_ANSWER_MESSAGE; timings has encode/search/retrieve/rerank/generate/total.",
+      "test_cmd": "python -m pytest tests/test_pipeline.py -q --no-skips -k PIP_003",
+      "passes": true
+    },
+    {
+      "id": "PIP-004",
+      "area": "pipeline",
+      "role": "SYSTEM",
+      "description": "answer_mcq / answer_mcq_with are greedy (temperature 0.0, stops_for(template,'mcq',style), mcq_max_tokens), use the generator passed in (a shared pipeline is never mutated: two threads with two different fake engines get their own engine's answers), default letters to the example's option keys, parse with the engine's mcq_style, and the prompt fits n_ctx even with 30 very long passages (fake generator counting tokens).",
+      "test_cmd": "python -m pytest tests/test_pipeline.py -q --no-skips -k PIP_004",
+      "passes": true
+    },
+    {
+      "id": "PIP-005",
+      "area": "pipeline",
+      "role": "SYSTEM",
+      "description": "Retrieval-only: answer() without a generator raises GeneratorUnavailableError; from_defaults with a missing or manifest-mismatched GGUF returns a pipeline with generator None and a logged warning, using the real committed encoder loaded through the asset manager.",
+      "test_cmd": "python -m pytest tests/test_pipeline.py -q --no-skips -k PIP_005",
+      "passes": true
+    },
+    {
+      "id": "PIP-006",
+      "area": "pipeline",
+      "role": "SYSTEM",
+      "description": "index_corpus persists to the given index_dir and reloads from cache on a second pipeline (returns True), and never writes when index_dir is None.",
+      "test_cmd": "python -m pytest tests/test_pipeline.py -q --no-skips -k PIP_006",
+      "passes": true
+    },
+    {
+      "id": "PIP-007",
+      "area": "pipeline",
+      "role": "SYSTEM",
+      "description": "CrossEncoderReranker (real model, HF cache or models/ copy) scores a relevant passage above an irrelevant one. (network on first run)",
+      "test_cmd": "python -m pytest tests/test_pipeline.py -q --no-skips -k PIP_007",
+      "passes": true
+    },
+    {
+      "id": "PIP-008",
+      "area": "pipeline",
+      "role": "SYSTEM",
+      "description": "pack_prompt is the single packing path (prepare_prompt, answer, answer_mcq_with and the orchestrator call it): it neutralises untrusted text; for kind freeform a query longer than max_query_tokens keeps its end (query_truncated); for kind mcq a 400-word stem and its options are never truncated (passages are fitted around them) and a scaffold that cannot fit raises ContextOverflowError; counts passages_dropped; uses the generator's template/mcq_style/mcq_max_tokens and the settings argument over the pipeline's own; the final prompt + max_tokens never exceeds n_ctx (fake generator, 4000-word query, 30 long passages).",
+      "test_cmd": "python -m pytest tests/test_pipeline.py -q --no-skips -k PIP_008",
+      "passes": true
+    },
+    {
+      "id": "PIP-009",
+      "area": "pipeline",
+      "role": "SYSTEM",
+      "description": "index_corpus(progress=cb) passes the callback to encoder.encode only when given (FakeEncoder without a progress parameter still works when progress is None); retrieval timings split encode and search.",
+      "test_cmd": "python -m pytest tests/test_pipeline.py -q --no-skips -k PIP_009",
+      "passes": true
+    },
+    {
+      "id": "HYB-001",
+      "area": "hybrid",
+      "role": "SYSTEM",
+      "description": "corpora.load_corpus: default medqa-memory from train.jsonl (examples and example_documents set); on a temp root without train.jsonl it returns medqa-memory-demo with fallback=True and a warning containing 'python scripts/download_medqa.py'; key None uses the `default` argument; demo only when asked; med-knowledge missing -> CorpusUnavailableError naming build_medical_datasets.py; med-knowledge with_examples joins data/medmcqa/train.jsonl rows by id (pqa-/card- documents map to None); a path such as 'notes.txt', '../x.txt' or an absolute path -> CorpusUnavailableError (no file read); load_custom_corpus(text) -> key custom-<hash12>, empty text -> CorpusUnavailableError.",
+      "test_cmd": "python -m pytest tests/test_hybrid_retriever.py -q --no-skips -k HYB_001",
+      "passes": true
+    },
+    {
+      "id": "HYB-002",
+      "area": "hybrid",
+      "role": "SYSTEM",
+      "description": "HybridRetriever.pipeline_for builds one RAGPipeline per (corpus, encoder, index type) into Paths.index_dir(ui.index_name(...)), reuses it in memory, reloads it from cache in a new retriever (loaded_from_cache True), and rebuilds (never errors) when the cache metadata is corrupted or the encoder signature changes; registered custom corpora are kept in an LRU of CUSTOM_CORPUS_CACHE_SIZE (a fifth registration drops the least recently used pipeline; an unregistered custom key -> CorpusUnavailableError).",
+      "test_cmd": "python -m pytest tests/test_hybrid_retriever.py -q --no-skips -k HYB_002",
+      "passes": true
+    },
+    {
+      "id": "HYB-003",
+      "area": "hybrid",
+      "role": "SYSTEM",
+      "description": "Concurrency: 8 threads requesting the same corpus trigger exactly one encode of the corpus (spy encoder); two different corpora build concurrently (the second does not wait for the first's lock); building_indexes() lists a key only while it builds; with the real committed encoder, a retrieve on demo completes while a medqa-memory-demo build is blocked in its progress callback.",
+      "test_cmd": "python -m pytest tests/test_hybrid_retriever.py -q --no-skips -k HYB_003",
+      "passes": true
+    },
+    {
+      "id": "HYB-004",
+      "area": "hybrid",
+      "role": "SYSTEM",
+      "description": "retrieve(RetrieveRequest) returns a RetrieveResponse with ranked passages (rank from 1, doc_id, cosine, BM25, rerank score when used), confidence computed with thresholds_for(encoder, corpus) (a fake override flips the verdict), encode/search/rerank timings, cold True only on the first request per index, corpus_fallback/warnings propagated (incl. 'uncalibrated confidence thresholds' for a pair without an entry); request corpus None uses the edge config default_corpus; use_reranker without a reranker -> 'reranker unavailable' warning and un-reranked results.",
+      "test_cmd": "python -m pytest tests/test_hybrid_retriever.py -q --no-skips -k HYB_004",
+      "passes": true
+    },
+    {
+      "id": "HYB-005",
+      "area": "hybrid",
+      "role": "SYSTEM",
+      "description": "build_index(progress=cb) forwards progress during an uncached build and returns an IndexBuildReport; with the real committed encoder, the medqa-memory-demo corpus builds with workers=4 and its embeddings equal a workers=1 build.",
+      "test_cmd": "python -m pytest tests/test_hybrid_retriever.py -q --no-skips -k HYB_005",
+      "passes": true
+    },
+    {
+      "id": "HYB-006",
+      "area": "hybrid",
+      "role": "SYSTEM",
+      "description": "Real default corpus (marker data): with data/medqa_raw/train.jsonl present, build_index('medqa-memory') on the committed medqa_ft encoder completes (all ~10.2k passages, progress reaches total), a second HybridRetriever loads it from cache, and a MedQA-style query returns confident hybrid results.",
+      "test_cmd": "python -m pytest tests/test_hybrid_retriever.py -q --no-skips -k HYB_006",
+      "passes": true
+    },
+    {
+      "id": "HYB-007",
+      "area": "hybrid",
+      "role": "SYSTEM",
+      "description": "scripts/calibrate_confidence.py --smoke (fake encoder, tiny corpora, temp root): implements context/04 section 4.1 exactly (off-domain set = config.OFF_DOMAIN_CALIBRATION_QUERIES; in-domain set from the MedQA train hash holdout with their own passages excluded from the calibration index; grid and tie-break order; zero off-domain confident queries at the chosen point), writes results/confidence_calibration.json-shaped output to --output (other keys preserved) and prints the YAML snippet; it never reads MedQA val/test or MedMCQA validation (spy on load_medqa_split).",
+      "test_cmd": "python -m pytest tests/test_hybrid_retriever.py -q --no-skips -k HYB_007",
+      "passes": true
+    },
+    {
+      "id": "HYB-008",
+      "area": "hybrid",
+      "role": "SYSTEM",
+      "description": "Committed calibration (marker data): results/confidence_calibration.json has entries medqa_ft/medqa-memory and medqa_ft/medqa-memory-demo with off_domain.confident == 0, re-running calibrate_confidence.py on the dev machine reproduces the chosen thresholds, and config/edge_config.yaml retriever.confidence equals the chosen values with a matching source string.",
+      "test_cmd": "python -m pytest tests/test_hybrid_retriever.py -q --no-skips -k HYB_008",
+      "passes": true
+    },
+    {
+      "id": "ORC-001",
+      "area": "orchestrator",
+      "role": "SYSTEM",
+      "description": "query with fakes: retrieval -> gate -> prepare_prompt -> engine; answer is the engine's text byte-for-byte (incl. surrounding whitespace); sources list exactly the prompt passages; cited_indices from '[1] ... [7] [2]' with 3 sources == [1, 2]; an uncited answer gets model_cited False and nothing appended.",
+      "test_cmd": "python -m pytest tests/test_rag_orchestrator.py -q --no-skips -k ORC_001",
+      "passes": true
+    },
+    {
+      "id": "ORC-002",
+      "area": "orchestrator",
+      "role": "SYSTEM",
+      "description": "Empty and abstained answers are never fabricated: engine output '  ' -> answer '  ', answer_empty True, cited_indices []; not-confident retrieval with abstain -> abstained True, engine not called, answer == ABSTAIN_MESSAGE; no code path copies passage text into the answer.",
+      "test_cmd": "python -m pytest tests/test_rag_orchestrator.py -q --no-skips -k ORC_002",
+      "passes": true
+    },
+    {
+      "id": "ORC-003",
+      "area": "orchestrator",
+      "role": "SYSTEM",
+      "description": "Retrieval-only mode: from_config with no usable GGUF (or load_llm=False) returns an orchestrator whose retrieve works, query raises EngineNotReadyError, and health() reports status degraded, mode retrieval_only and the reason.",
+      "test_cmd": "python -m pytest tests/test_rag_orchestrator.py -q --no-skips -k ORC_003",
+      "passes": true
+    },
+    {
+      "id": "ORC-004",
+      "area": "orchestrator",
+      "role": "SYSTEM",
+      "description": "stream_query emits retrieval, token*, done in that order with done.answer == ''.join(tokens); abstained -> retrieval, done; closing the iterator after the first token cancels generation (engine lock free); an engine error propagates to the caller.",
+      "test_cmd": "python -m pytest tests/test_rag_orchestrator.py -q --no-skips -k ORC_004",
+      "passes": true
+    },
+    {
+      "id": "ORC-005",
+      "area": "orchestrator",
+      "role": "SYSTEM",
+      "description": "Telemetry: QueryTelemetry fields are present and non-negative (incl. lock_wait_ms and prompt_eval_ms from the engine stats), cold True on the first query per index then False, tokens_per_s = completion_tokens / decode seconds, peak_rss_mb >= rss_mb > 0 (memory_usage_mb uses peak_wset on Windows / ru_maxrss elsewhere); metrics() aggregates warm totals, TTFT and tok/s with latency_summary and counts requests/abstentions/errors.",
+      "test_cmd": "python -m pytest tests/test_rag_orchestrator.py -q --no-skips -k ORC_005",
+      "passes": true
+    },
+    {
+      "id": "ORC-006",
+      "area": "orchestrator",
+      "role": "SYSTEM",
+      "description": "Defaults, settings and warnings: from_config defaults to the edge config default_corpus medqa-memory; on a temp root without train.jsonl the response has corpus 'medqa-memory-demo', corpus_fallback True and the download warning; an edge config YAML with llm.max_query_tokens 32 truncates a 100-word free-form query (query_truncated, END kept) and its context_safety_margin/freeform_max_tokens reach the engine call (prepare_prompt receives generation_settings(model_id)); a scaffold that cannot fit raises ContextOverflowError; 4 concurrent queries (threads) all complete with the fake engine.",
+      "test_cmd": "python -m pytest tests/test_rag_orchestrator.py -q --no-skips -k ORC_006",
+      "passes": true
+    },
+    {
+      "id": "EVL-001",
+      "area": "eval",
+      "role": "SYSTEM",
+      "description": "Metric functions match hand-computed values: reciprocal_rank, mrr_at_k, recall_at_k, accuracy (None counts wrong), wilson_interval, mcnemar_exact, latency_summary.",
+      "test_cmd": "python -m pytest tests/test_evaluation.py -q --no-skips -k EVL_001",
+      "passes": true
+    },
+    {
+      "id": "EVL-002",
+      "area": "eval",
+      "role": "SYSTEM",
+      "description": "evaluate_medqa_rag/leakage_guard raise LeakageError when corpus and eval share a question; remove documents whose source question is a rule-Q near-duplicate of an eval question (near_dup_questions_removed) and documents that are rule-P near-duplicates (near_duplicates_removed), eval set untouched; leakage_check records question_level and the extended near_dup_rule; always includes the closed-book baseline and paired McNemar results with Holm-adjusted p-values (holm_adjust matches hand-computed values); reports no macro precision/recall.",
+      "test_cmd": "python -m pytest tests/test_evaluation.py -q --no-skips -k EVL_002",
+      "passes": true
+    },
+    {
+      "id": "EVL-003",
+      "area": "eval",
+      "role": "SYSTEM",
+      "description": "End-to-end evaluate_medqa_rag with fake encoder+generator writes results matching context/03 section 6 (envelope, provenance, chance/majority baselines, gold_in_context_rate, context_overflows, query_truncated, mean_passages_in_prompt, passages_dropped_total) plus a predictions JSONL; the retrieval query is the question stem.",
+      "test_cmd": "python -m pytest tests/test_evaluation.py -q --no-skips -k EVL_003",
+      "passes": true
+    },
+    {
+      "id": "EVL-004",
+      "area": "eval",
+      "role": "SYSTEM",
+      "description": "evaluate_answer_ranking computes MRR@10/Recall@10 over a fixed candidate pool and option_accuracy over each question's own options (fake encoder with known geometry).",
+      "test_cmd": "python -m pytest tests/test_evaluation.py -q --no-skips -k EVL_004",
+      "passes": true
+    },
+    {
+      "id": "EVL-005",
+      "area": "eval",
+      "role": "SYSTEM",
+      "description": "sample_examples is seeded, order-stable and returns all examples when limit is None or >= n.",
+      "test_cmd": "python -m pytest tests/test_evaluation.py -q --no-skips -k EVL_005",
+      "passes": true
+    },
+    {
+      "id": "EVL-006",
+      "area": "eval",
+      "role": "SYSTEM",
+      "description": "scripts/eval_retriever.py evaluates the committed INT8 students on MedQA val with --limit and writes results/retriever_eval.json-shaped output to --output (CPU, offline).",
+      "test_cmd": "python -m pytest tests/test_evaluation.py -q --no-skips -k EVL_006",
+      "passes": true
+    },
+    {
+      "id": "EVL-007",
+      "area": "eval",
+      "role": "SYSTEM",
+      "description": "eval_pubmedqa.py pure parts: corpus = the contexts of all pqa_labeled rows (never long_answer or final_decision: no corpus passage contains any row's long_answer), built without knowledge.parse_pubmedqa_row (source check), results carry evaluation_type 'reading-comprehension (oracle-context pool)', retrieval hit@k by PMID, majority-class baseline, greedy generation (temperature 0.0) via the shared generator; runs on a fake dataset.",
+      "test_cmd": "python -m pytest tests/test_evaluation.py -q --no-skips -k EVL_007",
+      "passes": true
+    },
+    {
+      "id": "EVL-008",
+      "area": "eval",
+      "role": "SYSTEM",
+      "description": "evaluate_mcq(letters='ABCD') counts None and out-of-set letters as wrong parse failures, counts ContextOverflowError as context_overflows (wrong), records letters, and a raw output that contains the gold option text but parses to a wrong letter (or to None) is scored wrong.",
+      "test_cmd": "python -m pytest tests/test_evaluation.py -q --no-skips -k EVL_008",
+      "passes": true
+    },
+    {
+      "id": "CEV-001",
+      "area": "clinical-eval",
+      "role": "SYSTEM",
+      "description": "eval_clinical_rag.py loads MedMCQA validation from data/medmcqa/validation.jsonl (no network), keeps only single-answer 4-option rows, draws a seeded sample (default n=500, --limit configurable) and contains no hand-picked item (no 'acupuncture', no inline question text) anywhere in scripts/ or src/.",
+      "test_cmd": "python -m pytest tests/test_clinical_eval.py -q --no-skips -k CEV_001",
+      "passes": true
+    },
+    {
+      "id": "CEV-002",
+      "area": "clinical-eval",
+      "role": "SYSTEM",
+      "description": "CLINICAL_CONFIGS (harness_lm.clinical_eval) differ from their declared baseline by exactly one factor: phi2_medqa_memory's baseline is phi2_med_knowledge (factor corpus), factor model compares model + its template/mcq_style/mcq_max_tokens and is written out in factor_detail; encoder/top_k/mode are fixed in CLINICAL_CONFIGS; evaluate_clinical_rag reports a McNemar comparison with raw and Holm-adjusted p-values for every config whose baseline ran; a config whose model, corpus or reranker is unavailable is recorded as skipped with the reason (never silently dropped); engines and shared pipelines are never mutated.",
+      "test_cmd": "python -m pytest tests/test_clinical_eval.py -q --no-skips -k CEV_002",
+      "passes": true
+    },
+    {
+      "id": "CEV-003",
+      "area": "clinical-eval",
+      "role": "SYSTEM",
+      "description": "Each retrieval config runs evaluation.leakage_guard before scoring with corpus_for(key) loaded with_examples=True: an injected exact overlap raises LeakageError; a med-knowledge passage whose source MedMCQA train question equals a validation question (explanation not containing it) is removed by rule Q; a 5-word validation question's one-word variant with 2 shared options is removed; counts appear in leakage_check.",
+      "test_cmd": "python -m pytest tests/test_clinical_eval.py -q --no-skips -k CEV_003",
+      "passes": true
+    },
+    {
+      "id": "CEV-004",
+      "area": "clinical-eval",
+      "role": "SYSTEM",
+      "description": "eval_clinical_rag.py --smoke (fake engine, temp root, small corpora) writes a results JSON matching context/03 section 6 (letters ABCD, chance 0.25, majority letter, per-config CI, context_overflows, query_truncated, mean_passages_in_prompt, passages_dropped_total, comparisons with factor_detail and p_value_holm, knowledge_build) plus the predictions JSONL; two runs are identical except created_utc.",
+      "test_cmd": "python -m pytest tests/test_clinical_eval.py -q --no-skips -k CEV_004",
+      "passes": true
+    },
+    {
+      "id": "TRN-001",
+      "area": "training",
+      "role": "SYSTEM",
+      "description": "pool(mean|cls) is correct with padding; teacher_encode uses CLS pooling and prepends BGE_QUERY_INSTRUCTION to queries only; encode_hf is batch-invariant.",
+      "test_cmd": "python -m pytest tests/test_training.py -q --no-skips -k TRN_001",
+      "passes": true
+    },
+    {
+      "id": "TRN-002",
+      "area": "training",
+      "role": "SYSTEM",
+      "description": "relational_kd_loss is ~0 when student scores equal teacher scores, positive otherwise, and back-propagates.",
+      "test_cmd": "python -m pytest tests/test_training.py -q --no-skips -k TRN_002",
+      "passes": true
+    },
+    {
+      "id": "TRN-003",
+      "area": "training",
+      "role": "SYSTEM",
+      "description": "mnrl_loss masks every candidate column (positives AND hard negatives) whose text equals the row's positive, except the row's own positive.",
+      "test_cmd": "python -m pytest tests/test_training.py -q --no-skips -k TRN_003",
+      "passes": true
+    },
+    {
+      "id": "TRN-004",
+      "area": "training",
+      "role": "SYSTEM",
+      "description": "optimizer_steps_per_epoch uses ceil and accumulation_divisor gives the true window size for the last partial window.",
+      "test_cmd": "python -m pytest tests/test_training.py -q --no-skips -k TRN_004",
+      "passes": true
+    },
+    {
+      "id": "TRN-005",
+      "area": "training",
+      "role": "SYSTEM",
+      "description": "BestCheckpoint.restore puts back the best (not the last) weights; restore without a record raises RuntimeError.",
+      "test_cmd": "python -m pytest tests/test_training.py -q --no-skips -k TRN_005",
+      "passes": true
+    },
+    {
+      "id": "TRN-006",
+      "area": "training",
+      "role": "SYSTEM",
+      "description": "teacher_cache_key/digest_texts change when texts, model, max_length, pooling or instruction change.",
+      "test_cmd": "python -m pytest tests/test_training.py -q --no-skips -k TRN_006",
+      "passes": true
+    },
+    {
+      "id": "TRN-007",
+      "area": "training",
+      "role": "SYSTEM",
+      "description": "scripts/distill.py --synthetic on tiny local models (CPU) completes, writes only under outputs/harness_lm_synthetic, restores the best checkpoint before export (exported ONNX matches the best weights), quantizes, and writes training_metrics.json schema v2 with baseline and test sections.",
+      "test_cmd": "python -m pytest tests/test_training.py -q --no-skips -k TRN_007",
+      "passes": true
+    },
+    {
+      "id": "TRN-008",
+      "area": "training",
+      "role": "SYSTEM",
+      "description": "scripts/distill.py without --synthetic exits non-zero with a clear message when the dataset cannot be loaded (no silent synthetic fallback); --help lists no unused --epochs flag.",
+      "test_cmd": "python -m pytest tests/test_training.py -q --no-skips -k TRN_008",
+      "passes": true
+    },
+    {
+      "id": "TRN-009",
+      "area": "training",
+      "role": "SYSTEM",
+      "description": "scripts/finetune_medqa.py on a tiny model with synthetic retriever splits under a temp HARNESS_LM_ROOT: restores the best checkpoint, evaluates test once after selection, exports FP32+INT8, writes metrics schema v2 (variant medqa) and the plot to Paths.medqa_training_plot; a base model dir without weights fails with a message naming distill.py.",
+      "test_cmd": "python -m pytest tests/test_training.py -q --no-skips -k TRN_009",
+      "passes": true
+    },
+    {
+      "id": "TRN-010",
+      "area": "training",
+      "role": "SYSTEM",
+      "description": "scripts/search_compare.py benchmark helper does warm-up + repeated timing (p50/p95), uses CLS+instruction for the BGE teacher via harness_lm.training, and the demo corpus comes from harness_lm.data.",
+      "test_cmd": "python -m pytest tests/test_training.py -q --no-skips -k TRN_010",
+      "passes": true
+    },
+    {
+      "id": "TRN-011",
+      "area": "training",
+      "role": "SYSTEM",
+      "description": "finetune_medqa.py --variant rationale (tiny model, synthetic rationale pairs, temp root, --max-steps 2): writes only rationale_* artifacts (metrics variant rationale, test_fp32 null, plot at --plot-path) and leaves pre-existing medqa_* files byte-identical; explicit --train-file/--val-file/--output-dir/--metrics-path flags override defaults; --max-steps caps optimizer steps.",
+      "test_cmd": "python -m pytest tests/test_training.py -q --no-skips -k TRN_011",
+      "passes": true
+    },
+    {
+      "id": "QLR-001",
+      "area": "qlora",
+      "role": "SYSTEM",
+      "description": "sft.build_sft_features (fake tokenize): labels are -100 for every prompt position and equal the target ids for target positions; the last labelled id is the '<|im_end|>' id; a target longer than target_max_tokens is shortened by words while keeping the 'Final Answer: X' line (target_truncated); context is fitted passage-wise (the context still ends with '[END OF DOCUMENTS]'); returns None when prefix + suffix + target exceed max_length; SFTStats counts duplicates_removed, context_truncated, target_truncated and dropped_too_long.",
+      "test_cmd": "python -m pytest tests/test_qlora.py -q --no-skips -k QLR_001",
+      "passes": true
+    },
+    {
+      "id": "QLR-002",
+      "area": "qlora",
+      "role": "SYSTEM",
+      "description": "finetune_qwen_qlora.py renders training prompts from the SFT row parts (prompts.build_mcq_prompt_parts, template chatml, style rationale): for an SFT row the training prompt string equals what RAGPipeline.prepare_prompt builds for a qwen_med-like fake engine with the same context, and for non-truncated rows ids(prefix) + ids(context) + ids(suffix) == ids(full prompt) with the tokenizer used for training (tiny test tokenizer; the real Qwen2 tokenizer files when present).",
+      "test_cmd": "python -m pytest tests/test_qlora.py -q --no-skips -k QLR_002",
+      "passes": true
+    },
+    {
+      "id": "QLR-003",
+      "area": "qlora",
+      "role": "SYSTEM",
+      "description": "Precision policy: bf16 when torch.cuda.is_bf16_supported(), else fp16 autocast with torch.amp.GradScaler, fp32 on CPU; no float8 patch, no unconditional fp16 autocast; --no-4bit or CPU disables bitsandbytes (helper unit-tested with stubs).",
+      "test_cmd": "python -m pytest tests/test_qlora.py -q --no-skips -k QLR_003",
+      "passes": true
+    },
+    {
+      "id": "QLR-004",
+      "area": "qlora",
+      "role": "SYSTEM",
+      "description": "finetune_qwen_qlora.py --smoke on CPU (marker qlora; tiny random Qwen2 model + tokenizer built locally, LoRA via peft without 4-bit, synthetic rows, temp root): selects on val, restores the best adapter, evaluates test once (stop at <|im_end|>, parse style rationale), writes qlora_metrics.json schema harness-lm.qlora.v1 with synthetic true and data stats incl. target_truncated, only under outputs/qwen_med_qlora_synthetic. Needs the qlora extra (peft).",
+      "test_cmd": "python -m pytest tests/test_qlora.py -q --no-skips -k QLR_004",
+      "passes": true
+    },
+    {
+      "id": "QLR-005",
+      "area": "qlora",
+      "role": "SYSTEM",
+      "description": "export_qwen_gguf.py with a fake llama.cpp dir (python stub convert script + stub quantize executable): finds convert_hf_to_gguf.py and the quantize binary in each documented location on Windows/Linux naming, writes the GGUF to --out, upserts the llm:qwen_med manifest entry (unless --no-manifest), prints the post-export eval_clinical_rag command; a missing --llama-cpp-dir or binary exits 1 printing LLAMA_CPP_REPO_URL, LLAMA_CPP_TAG and build commands.",
+      "test_cmd": "python -m pytest tests/test_qlora.py -q --no-skips -k QLR_005",
+      "passes": true
+    },
+    {
+      "id": "API-001",
+      "area": "api",
+      "role": "SYSTEM",
+      "description": "create_app (marker api; fake orchestrator, TestClient): GET /health and /metrics return HealthResponse (incl. indexes_building, confidence_calibrated)/MetricsResponse; POST /retrieve works with no engine; POST /query with no engine -> 503 EdgeError ENGINE_NOT_READY; every route handler is a plain def (inspected). Needs the api extra + httpx (dev).",
+      "test_cmd": "python -m pytest tests/test_local_api.py -q --no-skips -k API_001",
+      "passes": true
+    },
+    {
+      "id": "API-002",
+      "area": "api",
+      "role": "SYSTEM",
+      "description": "Error mapping per context/02 section 18 (marker api): invalid body -> 422 EdgeError(VALIDATION_ERROR) with details.errors; corpus '../x.txt' or 'C:/x.txt' -> 422 and no file is read; unregistered 'custom-0123456789ab' or an unavailable corpus -> 404; ContextOverflowError -> 413; GenerationTimeoutError -> 504; an unexpected RuntimeError -> 500 with message 'internal error' and no traceback or exception text; body > 64 KiB -> 413 also for a chunked body without Content-Length; Content-Type text/plain -> 415; Origin http://evil.example -> 403 (http://127.0.0.1:8501 accepted).",
+      "test_cmd": "python -m pytest tests/test_local_api.py -q --no-skips -k API_002",
+      "passes": true
+    },
+    {
+      "id": "API-003",
+      "area": "api",
+      "role": "SYSTEM",
+      "description": "SSE (marker api): POST /query stream=true returns text/event-stream with events retrieval, token..., done whose data lines are one-line JSON; an exception after the first token produces exactly one final 'error' event with an EdgeError body; an error before streaming returns the JSON error status; a client disconnect after the first token (ASGI app driven directly with http.disconnect) closes the orchestrator iterator, the engine call ends with finish_reason cancelled and the engine lock is free within 2 s.",
+      "test_cmd": "python -m pytest tests/test_local_api.py -q --no-skips -k API_003",
+      "passes": true
+    },
+    {
+      "id": "API-004",
+      "area": "api",
+      "role": "SYSTEM",
+      "description": "Loopback-only by default (marker api): serve/validate_bind_host default to 127.0.0.1 and refuse 0.0.0.0 without allow_non_loopback; TrustedHostMiddleware rejects Host: evil.example (400) and accepts 127.0.0.1 and localhost; no CORS headers are sent; serve(prebuild=True) builds the default corpus index (progress on stderr) before uvicorn.run is called (spy).",
+      "test_cmd": "python -m pytest tests/test_local_api.py -q --no-skips -k API_004",
+      "passes": true
+    },
+    {
+      "id": "CLI-001",
+      "area": "cli",
+      "role": "SYSTEM",
+      "description": "`harness-lm info` (python -m harness_lm.cli info) exits 0 and reports resolved root, config path + validity, default corpus and fallback state, encoders found, LLMs installed/verified/selected with reason, manifest state, offline env, thread and worker settings; --json is valid JSON.",
+      "test_cmd": "python -m pytest tests/test_cli.py -q --no-skips -k CLI_001",
+      "passes": true
+    },
+    {
+      "id": "CLI-002",
+      "area": "cli",
+      "role": "SYSTEM",
+      "description": "`ask --no-generate --corpus demo` with the committed encoder prints ranked passages with cosine/BM25 and exits 0 when run from a different working directory; --json emits a valid RetrieveResponse; `--corpus FILE.txt` reads the file in the CLI and searches it as custom-<hash12>.",
+      "test_cmd": "python -m pytest tests/test_cli.py -q --no-skips -k CLI_002",
+      "passes": true
+    },
+    {
+      "id": "CLI-003",
+      "area": "cli",
+      "role": "SYSTEM",
+      "description": "`ask` with no usable LLM (missing or manifest-mismatched GGUF) degrades to retrieval-only with an explanatory message and exit 0.",
+      "test_cmd": "python -m pytest tests/test_cli.py -q --no-skips -k CLI_003",
+      "passes": true
+    },
+    {
+      "id": "CLI-004",
+      "area": "cli",
+      "role": "SYSTEM",
+      "description": "rag_pipeline.py keeps the legacy interface: --query works, --eval-medqa maps to eval-medqa, --help exits 0.",
+      "test_cmd": "python -m pytest tests/test_cli.py -q --no-skips -k CLI_004",
+      "passes": true
+    },
+    {
+      "id": "CLI-005",
+      "area": "cli",
+      "role": "SYSTEM",
+      "description": "Usage errors exit 2; eval-medqa refuses (exit 1, LeakageError message) a corpus/eval pairing that overlaps; --corpus-split val-half with --eval-split val is accepted.",
+      "test_cmd": "python -m pytest tests/test_cli.py -q --no-skips -k CLI_005",
+      "passes": true
+    },
+    {
+      "id": "CLI-006",
+      "area": "cli",
+      "role": "SYSTEM",
+      "description": "scripts/download_model.py is idempotent, verifies the GGUF magic and config.PINNED_SHA256 (a mismatching download is deleted, exit 1), supports --reranker (local cross-encoder copy, every file pinned) and --tinyllama (to Paths.tinyllama_gguf), and exits 1 on download failure (fake downloader).",
+      "test_cmd": "python -m pytest tests/test_cli.py -q --no-skips -k CLI_006",
+      "passes": true
+    },
+    {
+      "id": "CLI-007",
+      "area": "cli",
+      "role": "SYSTEM",
+      "description": "scripts/check_gpu.py exits 0 and reports CUDA availability on a CPU-only machine.",
+      "test_cmd": "python -m pytest tests/test_cli.py -q --no-skips -k CLI_007",
+      "passes": true
+    },
+    {
+      "id": "CLI-008",
+      "area": "cli",
+      "role": "SYSTEM",
+      "description": "Default corpus: `ask --no-generate` without --corpus uses medqa-memory; on a temp root without train.jsonl it prints the fallback warning with 'python scripts/download_medqa.py' on stderr, labels results medqa-memory-demo and exits 0.",
+      "test_cmd": "python -m pytest tests/test_cli.py -q --no-skips -k CLI_008",
+      "passes": true
+    },
+    {
+      "id": "CLI-009",
+      "area": "cli",
+      "role": "SYSTEM",
+      "description": "`harness-lm index --corpus medqa-memory-demo --workers 2` prints progress lines to stderr ending at 100%, reports built, and a second run reports loaded from cache; --rebuild rebuilds; --corpus all builds every available corpus; an explicitly requested unavailable corpus (med-knowledge without its file) exits 1 naming the build script.",
+      "test_cmd": "python -m pytest tests/test_cli.py -q --no-skips -k CLI_009",
+      "passes": true
+    },
+    {
+      "id": "CLI-010",
+      "area": "cli",
+      "role": "SYSTEM",
+      "description": "`harness-lm serve`: without fastapi installed (simulated) exits 1 with the api-extra install hint; with a busy port exits 1 naming the port; a non-loopback --host is refused unless --allow-non-loopback (validate_bind_host); harness_lm.local_api imports without fastapi (bind.py stdlib only).",
+      "test_cmd": "python -m pytest tests/test_cli.py -q --no-skips -k CLI_010",
+      "passes": true
+    },
+    {
+      "id": "CLI-011",
+      "area": "cli",
+      "role": "SYSTEM",
+      "description": "Windows console safety: a subprocess with PYTHONIOENCODING=cp1252 printing passages containing non-cp1252 characters (e.g. Greek, arrows) exits 0 without UnicodeEncodeError (CLI reconfigures stdout/stderr).",
+      "test_cmd": "python -m pytest tests/test_cli.py -q --no-skips -k CLI_011",
+      "passes": true
+    },
+    {
+      "id": "CLI-012",
+      "area": "cli",
+      "role": "SYSTEM",
+      "description": "Pinned hashes (marker network): every config.PINNED_SHA256 entry equals the SHA-256 that Hugging Face reports for that file (LFS/file metadata via huggingface_hub, no full download), and the Phi-2 entry equals 324356668fa5ba9f4135de348447bb2bbe2467eaa1b8fcfb53719de62fbd2499.",
+      "test_cmd": "python -m pytest tests/test_cli.py -q --no-skips -k CLI_012",
+      "passes": false
+    },
+    {
+      "id": "APP-001",
+      "area": "app",
+      "role": "SYSTEM",
+      "description": "ui.esc and the block helpers escape <script>, '<5 mg', '$' and '*' in corpus text, user text and model output; results/passages blocks are single HTML strings with the card wrapper.",
+      "test_cmd": "python -m pytest tests/test_app.py -q --no-skips -k APP_001",
+      "passes": true
+    },
+    {
+      "id": "APP-002",
+      "area": "app",
+      "role": "SYSTEM",
+      "description": "ui.index_name includes corpus, encoder and index type; corpus_cache_key is stable and content-sensitive.",
+      "test_cmd": "python -m pytest tests/test_app.py -q --no-skips -k APP_002",
+      "passes": true
+    },
+    {
+      "id": "APP-003",
+      "area": "app",
+      "role": "SYSTEM",
+      "description": "Streamlit AppTest on a temp root without train.jsonl or a GGUF: app.py defaults to the MedQA case memory, shows the fallback warning with the download command, shows retrieval results for the default question and a 'generation unavailable' notice, with no exception.",
+      "test_cmd": "python -m pytest tests/test_app.py -q --no-skips -k APP_003",
+      "passes": true
+    },
+    {
+      "id": "APP-004",
+      "area": "app",
+      "role": "SYSTEM",
+      "description": "app.py has no remote font/asset URLs, no unsafe_allow_html, no deprecated use_container_width, imports no heavy module at top level besides streamlit, and imports neither httpx nor harness_lm.dashboard_client nor transformers (no live teacher tab).",
+      "test_cmd": "python -m pytest tests/test_app.py -q --no-skips -k APP_004",
+      "passes": true
+    },
+    {
+      "id": "APP-005",
+      "area": "app",
+      "role": "SYSTEM",
+      "description": "Streamlit AppTest: an empty custom corpus shows a warning and stops instead of searching the demo corpus; an uploaded corpus goes through orchestrator.register_custom_corpus (never a path); the MedQA option is labelled as case memory with its split.",
+      "test_cmd": "python -m pytest tests/test_app.py -q --no-skips -k APP_005",
+      "passes": true
+    },
+    {
+      "id": "APP-006",
+      "area": "app",
+      "role": "SYSTEM",
+      "description": "app.py runs in-process on RagOrchestrator (no API process): model output is rendered only via ui.answer_text_html (escaped, no markdown) \u2014 ui tests show that '![x](http://e/x.png)', '<img src=x onerror=alert(1)>', '$x$' and '**b**' in model output, corpus text and sources come out inert; uncited answers are labelled 'model gave no citation'.",
+      "test_cmd": "python -m pytest tests/test_app.py -q --no-skips -k APP_006",
+      "passes": true
+    },
+    {
+      "id": "APP-007",
+      "area": "app",
+      "role": "SYSTEM",
+      "description": "Index-build progress and lifecycle: app.py passes a progress callback to the orchestrator's build that drives st.progress with ui.progress_text; the orchestrator is created once through @st.cache_resource (keyed on config path + mtime + model) and reused across reruns (factory spy called once over 3 reruns); an AppTest on a temp root (medqa-memory-demo, uncached) records at least one progress update and finishes with results.",
+      "test_cmd": "python -m pytest tests/test_app.py -q --no-skips -k APP_007",
+      "passes": true
+    },
+    {
+      "id": "DOC-001",
+      "area": "docs",
+      "role": "REVIEWER",
+      "description": "Every command in README.md and docs/COMMANDS.md refers to an existing script/module and only to flags its argparse accepts.",
+      "test_cmd": "python -m pytest tests/test_docs.py -q --no-skips -k DOC_001",
+      "passes": true
+    },
+    {
+      "id": "DOC-002",
+      "area": "docs",
+      "role": "REVIEWER",
+      "description": "README.md quotes no metric without citing a committed JSON path that contains it; superseded claims (0.5339 headline, 'C++ inference backend', 'execution providers', '21.82 MB', 'Python 3.9+') and every antigravity claim in harness/doc_claims.json are gone or explicitly labelled historical.",
+      "test_cmd": "python -m pytest tests/test_docs.py -q --no-skips -k DOC_002",
+      "passes": true
+    },
+    {
+      "id": "DOC-003",
+      "area": "docs",
+      "role": "REVIEWER",
+      "description": "results/historical/README.md explains why each pre-fix number is invalid (leakage, letter parser, last-epoch export, n=20); historical JSON files are moved there.",
+      "test_cmd": "python -m pytest tests/test_docs.py -q --no-skips -k DOC_003",
+      "passes": true
+    },
+    {
+      "id": "DOC-004",
+      "area": "docs",
+      "role": "REVIEWER",
+      "description": "docs/ interview and explainer documents contain none of the contradicted claims listed in harness/doc_claims.json and state that metrics are pending regeneration with the fixed pipeline; the only exemptions are lines carrying '(historical, invalid:' and lines under a heading containing 'Historical' (a sentence such as 'unlike the historical baseline, we reach 43.75%' is flagged).",
+      "test_cmd": "python -m pytest tests/test_docs.py -q --no-skips -k DOC_004",
+      "passes": true
+    },
+    {
+      "id": "DOC-005",
+      "area": "docs",
+      "role": "REVIEWER",
+      "description": "README.md and docs/COMMANDS.md document: default corpus medqa-memory + fallback, `harness-lm index`, confidence calibration (calibrate_confidence.py), `harness-lm serve` + every API endpoint with a stdlib (urllib) client example, the edge config + manifest workflow (prepare_offline_bundle.py) with the sentence that the manifest proves integrity since bundling and not authenticity, the socket guard as a test aid (not an air gap), loopback-only dashboard/API, the GPU-machine steps (download, build_medical_datasets, preprocess, distill, finetune_medqa both variants, QLoRA, export at LLAMA_CPP_TAG, eval_clinical_rag), PubMedQA as reading comprehension, and the research-only disclaimer.",
+      "test_cmd": "python -m pytest tests/test_docs.py -q --no-skips -k DOC_005",
+      "passes": true
+    },
+    {
+      "id": "TOL-004",
+      "area": "integration",
+      "role": "SYSTEM",
+      "description": "Importing harness_lm and every module/subpackage except harness_lm.training and harness_lm.local_api.app (harness_lm.local_api itself must import without fastapi) (checked in a fresh subprocess each) loads none of torch, transformers, sentence_transformers, llama_cpp, streamlit, datasets, fastapi, uvicorn, peft, bitsandbytes, httpx, pandas, pyarrow.",
+      "test_cmd": "python -m pytest tests/test_tooling.py -q --no-skips -k TOL_004",
+      "passes": true
+    },
+    {
+      "id": "TOL-006",
+      "area": "integration",
+      "role": "SYSTEM",
+      "description": "harness/verify_local.py `all` passes on the dev machine: python 3.10-3.12, deps (core incl. pydantic/yaml/psutil), ml-deps, committed artifacts, ONNX encode check, edge-config (config/edge_config.yaml validates, default corpus medqa-memory, every encoder path exists), manifest (absent = PASS with note; present = every entry matches its file and every pinned asset equals config.PINNED_SHA256).",
+      "test_cmd": "python harness/verify_local.py all",
+      "passes": true
+    },
+    {
+      "id": "TOL-007",
+      "area": "integration",
+      "role": "SYSTEM",
+      "description": "Merge cleanup: harness_lm/api.py, harness_lm/orchestrator.py, harness_lm/dashboard_client.py, hybrid_retriever/{encoder,reranker,corpus}.py, offline_asset_manager/config.py, harness/verify_offline.py, scripts/run_offline.{sh,ps1}, tests/test_dashboard.py and context/{01-repo-audit,02-edge-architecture,03-module-contracts,04-model-manifest}.md do not exist, and no file outside CLAUDE.md, context/, tests/test_tooling.py, harness/features.json, harness/progress.md, harness/doc_claims.json and results/historical/ references them.",
+      "test_cmd": "python -m pytest tests/test_tooling.py -q --no-skips -k TOL_007",
+      "passes": true
+    },
+    {
+      "id": "TOL-008",
+      "area": "integration",
+      "role": "SYSTEM",
+      "description": "harness/verify_local.py `offline-smoke` (in a subprocess with HARNESS_LM_SOCKET_GUARD=1 and the HF offline env): builds/loads the default medqa-memory index through RagOrchestrator.from_config(load_llm=False) (or the medqa-memory-demo fallback, printing which, with progress), answers each of config.IN_DOMAIN_PROBES as confident and config.OFF_DOMAIN_PROBE as not confident under thresholds_for(encoder, corpus) (failing with 'uncalibrated' when the pair has no calibrated entry), raises no OfflineViolationError, and prints current and peak RSS (memory_usage_mb) measured inside the working process before it exits.",
+      "test_cmd": "python harness/verify_local.py offline-smoke",
+      "passes": true
+    },
+    {
+      "id": "CFG-005",
+      "area": "integration",
+      "role": "SYSTEM",
+      "description": "Corpus and dataset constants: DEFAULT_CORPUS == 'medqa-memory', CORPUS_KEYS order, CUSTOM_CORPUS_KEY_RE, MEDMCQA/PUBMEDQA repo + file constants, QWEN_BASE_MODEL, LLAMA_CPP_TAG (non-empty, starts with 'b'), LLAMA_CPP_INSTALL_HINT, OFFLINE_ENV_DEFAULTS, TEMPLATES, NEAR_DUP_* constants, PINNED_SHA256 (Phi-2 entry = the documented hash), IN_DOMAIN_PROBES/OFF_DOMAIN_PROBE and OFF_DOMAIN_CALIBRATION_QUERIES (>= 40, containing OFF_DOMAIN_PROBE) exist in config and are imported (not redefined) by every module that uses them (source scan).",
+      "test_cmd": "python -m pytest tests/test_config.py -q --no-skips -k CFG_005",
+      "passes": true
+    },
+    {
+      "id": "OFL-003",
+      "area": "integration",
+      "role": "SYSTEM",
+      "description": "Entry points apply the offline env before heavy imports and honour HARNESS_LM_SOCKET_GUARD=1: a subprocess running harness_lm.cli info reports offline env active, and with the guard env var a connection attempt to 203.0.113.1 made after cli startup raises OfflineViolationError; app.py and local_api.create_app call the same helpers (verified by source inspection and a call spy).",
+      "test_cmd": "python -m pytest tests/test_offline.py -q --no-skips -k OFL_003",
+      "passes": true
+    },
+    {
+      "id": "OFL-004",
+      "area": "integration",
+      "role": "SYSTEM",
+      "description": "Runtime HF loads are local-only: CrossEncoderReranker (fake sentence_transformers module) passes local_files_only=True and with model=None uses Paths.reranker_local_dir when it exists; OfflineAssetManager.reranker_dir() is the only verifying path; no runtime module or app.py contains an unguarded from_pretrained/CrossEncoder/SentenceTransformer call, a network-client import or a non-loopback URL (rules B7/B8).",
+      "test_cmd": "python -m pytest tests/test_offline.py -q --no-skips -k OFL_004",
+      "passes": true
+    },
+    {
+      "id": "OFL-005",
+      "area": "integration",
+      "role": "SYSTEM",
+      "description": "Under an active socket guard in-process: ask --no-generate on the default corpus of a temp root (medqa-memory-demo fallback), HybridRetriever.retrieve and RagOrchestrator.health complete with zero OfflineViolationError.",
+      "test_cmd": "python -m pytest tests/test_offline.py -q --no-skips -k OFL_005",
+      "passes": true
+    },
+    {
+      "id": "OFL-006",
+      "area": "integration",
+      "role": "SYSTEM",
+      "description": ".streamlit/config.toml sets [server] address = \"127.0.0.1\", headless = true, fileWatcherType = \"none\" and [browser] gatherUsageStats = false, serverAddress = \"localhost\"; app.py and harness_lm.ui contain no remote URL (fonts, CDNs, images).",
+      "test_cmd": "python -m pytest tests/test_offline.py -q --no-skips -k OFL_006",
+      "passes": true
+    },
+    {
+      "id": "GEN-004",
+      "area": "integration",
+      "role": "SYSTEM",
+      "description": "LlamaCppGenerator (EdgeLLMEngine subclass, legacy signature): missing GGUF raises FileNotFoundError naming scripts/download_model.py; missing llama_cpp raises GeneratorUnavailableError; with a fake llama_cpp module the constructor receives n_ctx/n_threads/n_gpu_layers/seed and no temperature, and generate passes temperature/stop/max_tokens/seed per call.",
+      "test_cmd": "python -m pytest tests/test_generation.py -q --no-skips -k GEN_004",
+      "passes": true
+    },
+    {
+      "id": "AST-005",
+      "area": "integration",
+      "role": "SYSTEM",
+      "description": "Tampered GGUF: with a manifest whose llm:phi2 sha differs (fake llama_cpp), load_llm refuses it with ASSET_CHECKSUM_MISMATCH, select_llm never picks it, and RagOrchestrator.from_config comes up retrieval-only with the mismatch in llm_reason; a tampered encoder ONNX is refused and the next available variant is used with a warning.",
+      "test_cmd": "python -m pytest tests/test_offline_asset_manager.py -q --no-skips -k AST_005",
+      "passes": true
+    },
+    {
+      "id": "INT-001",
+      "area": "integration",
+      "role": "SYSTEM",
+      "description": "Repo-wide harness checks: `python harness/hooks/dispatch.py check-features` and `check-boundaries` exit 0 on the whole repository (no boundary violation in src/, scripts/, app.py, rag_pipeline.py, tests/), and every area of features.json has at least one pytest feature whose named test exists.",
+      "test_cmd": "python -m pytest tests/test_integration.py -q --no-skips -k INT_001",
+      "passes": true
+    },
+    {
+      "id": "INT-002",
+      "area": "integration",
+      "role": "SYSTEM",
+      "description": "Single implementations (source scan of src/ and app.py): llama_cpp is imported only under src/harness_lm/edge_llm_engine/; onnxruntime.InferenceSession is constructed only in onnx_utils.py; the template literals 'Instruct:', '<|im_start|>' and '<|assistant|>' appear only in prompts.py; fit_passages_to_budget is called only from pipeline.py and sft.py; assess_retrieval_confidence only from pipeline.py; parse_option_letter only from pipeline.py and evaluation.py.",
+      "test_cmd": "python -m pytest tests/test_integration.py -q --no-skips -k INT_002",
+      "passes": true
+    },
+    {
+      "id": "LLM-001",
+      "area": "local-model",
+      "role": "SYSTEM",
+      "description": "Phi-2 GGUF loads through LlamaCppGenerator and greedy generation is identical across two calls. (model)",
+      "test_cmd": "python -m pytest tests/test_local_model.py -q --no-skips -k LLM_001",
+      "passes": true
+    },
+    {
+      "id": "LLM-002",
+      "area": "local-model",
+      "role": "SYSTEM",
+      "description": "answer_mcq on 10 MedQA val questions returns a parsed letter for >= 8 of them (parse rate, not accuracy). (model)",
+      "test_cmd": "python -m pytest tests/test_local_model.py -q --no-skips -k LLM_002",
+      "passes": true
+    },
+    {
+      "id": "LLM-003",
+      "area": "local-model",
+      "role": "SYSTEM",
+      "description": "answer() with 25 long passages never exceeds n_ctx (no llama.cpp context error) and returns non-empty text. (model)",
+      "test_cmd": "python -m pytest tests/test_local_model.py -q --no-skips -k LLM_003",
+      "passes": true
+    },
+    {
+      "id": "LLM-004",
+      "area": "local-model",
+      "role": "SYSTEM",
+      "description": "CLI `ask` full RAG on the demo corpus returns a non-empty grounded answer and exit 0. (model)",
+      "test_cmd": "python -m pytest tests/test_local_model.py -q --no-skips -k LLM_004",
+      "passes": true
+    },
+    {
+      "id": "LLM-005",
+      "area": "local-model",
+      "role": "SYSTEM",
+      "description": "CLI eval-medqa --corpus-split val-half --eval-split val --limit 10 writes a schema-valid results file with closed-book baseline and leakage_check.overlap == 0. (model)",
+      "test_cmd": "python -m pytest tests/test_local_model.py -q --no-skips -k LLM_005",
+      "passes": true
+    },
+    {
+      "id": "LLM-006",
+      "area": "local-model",
+      "role": "SYSTEM",
+      "description": "Streamlit AppTest with Phi-2 present produces a streamed generated answer (escaped) with its sources listed separately. (model)",
+      "test_cmd": "python -m pytest tests/test_local_model.py -q --no-skips -k LLM_006",
+      "passes": true
+    },
+    {
+      "id": "LLM-007",
+      "area": "local-model",
+      "role": "SYSTEM",
+      "description": "Phi-2 through EdgeLLMEngine: ''.join(stream) equals greedy generate for the same prompt; count_tokens(prompt) equals the completion's usage.prompt_tokens; reset+seed make two calls identical. (model)",
+      "test_cmd": "python -m pytest tests/test_local_model.py -q --no-skips -k LLM_007",
+      "passes": true
+    },
+    {
+      "id": "LLM-008",
+      "area": "local-model",
+      "role": "SYSTEM",
+      "description": "RagOrchestrator.from_config() with Phi-2 on the default corpus: query returns the raw answer, valid cited_indices only, sources, telemetry with ttft_ms > 0, tokens_per_s > 0 and peak_rss_mb >= rss_mb. (model)",
+      "test_cmd": "python -m pytest tests/test_local_model.py -q --no-skips -k LLM_008",
+      "passes": true
+    },
+    {
+      "id": "LLM-009",
+      "area": "local-model",
+      "role": "SYSTEM",
+      "description": "eval_clinical_rag.py --limit 10 --configs phi2_closed,phi2_med_knowledge,phi2_medqa_memory with Phi-2 writes a schema-valid results file (to a temp --output) with leakage_check.overlap == 0 and McNemar comparisons with Holm p-values; smoke only, never cited. (model)",
+      "test_cmd": "python -m pytest tests/test_local_model.py -q --no-skips -k LLM_009",
+      "passes": true
+    },
+    {
+      "id": "LLM-010",
+      "area": "local-model",
+      "role": "SYSTEM",
+      "description": "harness/verify_local.py offline-generate: under the socket guard, one Phi-2 answer on the default corpus with telemetry and peak RSS printed, zero OfflineViolationError. (model)",
+      "test_cmd": "python harness/verify_local.py offline-generate",
+      "passes": true
+    },
+    {
+      "id": "GPU-001",
+      "area": "gpu",
+      "role": "SYSTEM",
+      "description": "CUDA is visible to torch on the training machine.",
+      "test_cmd": "python harness/verify_local.py gpu",
+      "passes": false
+    },
+    {
+      "id": "GPU-002",
+      "area": "gpu",
+      "role": "SYSTEM",
+      "description": "One AMP training step of the tiny model on CUDA produces finite losses for relational KD and MNRL. (gpu)",
+      "test_cmd": "python -m pytest tests/test_gpu_training.py -q --no-skips -k GPU_002",
+      "passes": false
+    },
+    {
+      "id": "GPU-003",
+      "area": "gpu",
+      "role": "SYSTEM",
+      "description": "After `python scripts/distill.py` on the GPU machine: outputs/harness_lm/training_metrics.json is schema v2, non-synthetic, has baseline/best/test sections, and the INT8 ONNX in student_onnx/ came from the best checkpoint (parity recorded). (gpu)",
+      "test_cmd": "python -m pytest tests/test_gpu_training.py -q --no-skips -k GPU_003",
+      "passes": false
+    },
+    {
+      "id": "GPU-004",
+      "area": "gpu",
+      "role": "SYSTEM",
+      "description": "After download_medqa + preprocess_medqa + finetune_medqa on the GPU machine: manifest overlaps are 0, medqa_training_metrics.json is schema v2 with test_fp32 and test_int8_onnx, and outputs/medqa_student_quantized.onnx is refreshed. (gpu)",
+      "test_cmd": "python -m pytest tests/test_gpu_training.py -q --no-skips -k GPU_004",
+      "passes": false
+    },
+    {
+      "id": "GPU-005",
+      "area": "gpu",
+      "role": "REVIEWER",
+      "description": "After retraining: results/medqa_rag_eval.json (eval split test, corpus train) and results/retriever_eval.json are regenerated with the new encoders and README's results table cites them. (gpu)",
+      "test_cmd": "python -m pytest tests/test_gpu_training.py -q --no-skips -k GPU_005",
+      "passes": false
+    },
+    {
+      "id": "GPU-006",
+      "area": "gpu",
+      "role": "SYSTEM",
+      "description": "After build_medical_datasets + finetune_medqa.py --variant rationale on the GPU machine: outputs/rationale_student_quantized.onnx + rationale_training_metrics.json (variant rationale) exist and the MedQA student artifacts are unchanged (sha256 compared to git HEAD). (gpu)",
+      "test_cmd": "python -m pytest tests/test_gpu_training.py -q --no-skips -k GPU_006",
+      "passes": false
+    },
+    {
+      "id": "GPU-007",
+      "area": "gpu",
+      "role": "SYSTEM",
+      "description": "After finetune_qwen_qlora.py on the GPU machine: outputs/qwen_med_qlora/qlora_metrics.json is schema harness-lm.qlora.v1, synthetic false, best chosen on val, test reported once with n and CI, data stats present, adapter and merged dirs exist. (gpu)",
+      "test_cmd": "python -m pytest tests/test_gpu_training.py -q --no-skips -k GPU_007",
+      "passes": false
+    },
+    {
+      "id": "GPU-008",
+      "area": "gpu",
+      "role": "REVIEWER",
+      "description": "After export_qwen_gguf.py + eval_clinical_rag.py: models/llms/qwen2.5-1.5b-med-qlora.Q4_K_M.gguf matches its manifest entry, results/clinical_rag_eval.json (n=500 seeded MedMCQA validation) contains the phi2 and qwen_med configs with comparisons, and README cites it with n, CI and McNemar p-values only. (gpu)",
+      "test_cmd": "python -m pytest tests/test_gpu_training.py -q --no-skips -k GPU_008",
+      "passes": false
     }
   ]
 }

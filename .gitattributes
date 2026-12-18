@@ -1,0 +1,7 @@
+# Shell scripts must keep LF endings on every platform (Git for Windows would otherwise check them out as CRLF,
+# which breaks `sh`/`bash`).
+*.sh text eol=lf
+# Binary artifacts committed with the repo.
+*.onnx binary
+*.png binary
+*.pdf binary

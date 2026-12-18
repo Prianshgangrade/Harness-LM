@@ -1,6 +1,11 @@
+# Loopback-only, offline dashboard (context/01 D22). Streamlit reads this file when the server starts, before
+# app.py runs, so these keys (not environment variables set inside app.py) are what take effect.
 [server]
-# Prevent Streamlit's LocalSourcesWatcher from probing lazy submodules
+address = "127.0.0.1"
+headless = true
+# Prevent Streamlit's LocalSourcesWatcher from probing lazy transformers submodules.
 fileWatcherType = "none"
 
 [browser]
 gatherUsageStats = false
+serverAddress = "localhost"

@@ -1,64 +1,66 @@
-# HARNESS-LM Rebuild Progress Ledger
+# Harness Progress — Session Handoff
 
-Last Updated: 2026-12-02
-Active Phase: Complete — All 6 Edge Modules Rebuilt + Qwen2.5-1.5B-Med-QLoRA & Clinical RAG Upgrades Verified Offline
-Active Module: `edge-dashboard` + Clinical Knowledge Corpus (`med_knowledge`), Rationale Retriever (`med_rationale_int8`), & `qwen25_15b_med_q4` GGUF Complete
-Passing Features: `23 / 23` (`F01`–`F23` verified under offline guards)
+Read this first in every session; update it last. Source of truth for *what is done* is `harness/features.json`
+(machine-checked). This file carries the human-readable handoff: what is active, what is stuck, what is next.
 
----
+<!-- AUTO:BEGIN (maintained by `python harness/hooks/dispatch.py sync-progress`; do not edit by hand) -->
+**Passing features: 166 / 175**  (synced 2026-12-18 18:41Z)
 
-## Hardware Profile Detected (Current Dev Workstation)
+| Area | Passing | Total |
+|---|---|---|
+| tooling | 5 | 5 |
+| config | 4 | 4 |
+| offline | 2 | 2 |
+| data | 9 | 9 |
+| generation | 8 | 8 |
+| retrieval | 7 | 7 |
+| encoder | 7 | 7 |
+| engine | 6 | 6 |
+| assets | 7 | 7 |
+| knowledge | 10 | 10 |
+| pipeline | 9 | 9 |
+| hybrid | 8 | 8 |
+| orchestrator | 6 | 6 |
+| eval | 8 | 8 |
+| clinical-eval | 4 | 4 |
+| training | 11 | 11 |
+| qlora | 5 | 5 |
+| api | 4 | 4 |
+| cli | 11 | 12 |
+| app | 7 | 7 |
+| docs | 5 | 5 |
+| integration | 13 | 13 |
+| local-model | 10 | 10 |
+| gpu | 0 | 8 |
 
-- **OS:** Windows (`f:\harness_llm`)
-- **CPU:** `12` logical cores (`os.cpu_count() = 12`)
-- **System RAM:** `23.37 GB` total — runtime edge budget ceiling: `<= 4096 MB`
-- **GPU / VRAM:** `NVIDIA GeForce GTX 1650`, `4095.7 MB` total (`~3.45 GB` free idle)
-- **Active Edge Profiles:**
-  - `standard_4gb` (default): `Qwen2.5-1.5B-Med-QLoRA Q4_K_M` (`qwen25_15b_med_q4`, `940.37 MB`, `n_ctx=1024`, `prompt_format=chatml`) + `medqa_ft_int8` / `med_rationale_int8` ONNX + FAISS HNSW
-  - `phi2_q4`: `Phi-2 2.7B Q4_K_M` (`1.79 GB`, `n_ctx=1024`, `prompt_format=instruct`)
-  - `compact_edge`: `TinyLlama 1.1B Q4_K_M` (`n_ctx=1024`, `prompt_format=instruct`)
+**Next unpassed feature:** `CLI-012` (cli) - Pinned hashes (marker network): every config.PINNED_SHA256 entry equals the SHA-256 that Hugging Face reports for that file (LFS/file metadata via huggingface_hub, no full download), and the Phi-2 entry equals 324356668fa5ba9f4135de348447bb2bbe2467eaa1b8fcfb53719de62fbd2499.
 
----
+`python -m pytest tests/test_cli.py -q --no-skips -k CLI_012`
+<!-- AUTO:END -->
 
-## Clinical RAG & QLoRA Upgrade Benchmarks (`scripts/eval_clinical_rag.py`)
+## Active area
+**Area:** `local-model` verified (`10/10`); remaining work is network (`CLI-012`) and GPU training/eval (`GPU-001`..`GPU-008`).
 
-- **Suggestion 1 — Curated Explanatory Corpus (`med_knowledge`):**
-  - `6,511` passages (`data/med_knowledge_corpus.jsonl`): `11` structured Biostatistics & Study-Design reference cards + `1,000` cached PubMedQA `long_answer` rationales + `5,500` clean MedMCQA train clinical explanations.
-- **Suggestion 3 — Contrastive Rationale Retriever (`med_rationale_int8`) + Reranking:**
-  - Fine-tuned MiniLM (`scripts/finetune_medqa.py`, `612 MB` peak VRAM, `90` steps) on `10,311` contrastive pairs (`900` val): **Val MRR@10 `0.4043 → 0.4591`, Recall@10 `0.5967 → 0.6411`**. Preserved `medqa_ft_int8` (`0.1579` MedQA test MRR@10) intact as default `medqa_val` variant while wiring `med_rationale_int8` cleanly into `config/edge_config.yaml` and `indexes/med_knowledge_med_rationale_int8_hnsw/`.
-- **Suggestion 4 — QLoRA Fine-Tuned `Qwen2.5-1.5B-Instruct` (`qwen25_15b_med_q4`):**
-  - 4-bit NF4 `r=8` QLoRA (`scripts/finetune_qwen_qlora.py`, `lr=5e-5`, `max_length=352`, `16` optimizer steps) on `3,139` verdict-first clinical rationale SFT examples (`PubMedQA` + `MedMCQA` explanations + biostatistics elimination):
-    - **Validation Loss:** `0.5976 → 0.2450` (Step 8: `0.3029`, Step 16: `0.2450`)
-    - **Peak Training VRAM:** `1,979.1 MB` (strictly inside GTX 1650 `4 GB` VRAM limit)
-    - **Quantized GGUF Artifact:** `models/llms/qwen2.5-1.5b-med-qlora.Q4_K_M.gguf` (`940.37 MB`) via `llama.cpp b12900`
-- **3-Way Held-Out Offline Clinical Evaluation (`16` untouched `MedMCQA` val MCQs + Acupuncture Case-Series MCQ):**
-  - Original `Phi-2 + medqa_val` (before prompt/corpus/QLoRA upgrades): Acupuncture=`F` (False), Held-out=`4/16` (`25.0%`), `11–12 tok/s`
-  - `Phi-2 + medqa_val` (with updated `PROMPT_INSTRUCTION`): Acupuncture=`B` (True), Held-out=`5/16` (`31.25%`), RSS=`2,764.6 MB`, `~11–12 tok/s`
-  - `Phi-2 + med_knowledge + Cross-Encoder`: Acupuncture=`B` (True), Held-out=`6/16` (`37.5%`), RSS=`3,166.66 MB`
-  - `Base Qwen2.5-1.5B-Instruct (4-bit GPU) + med_knowledge + Cross-Encoder`: Acupuncture=`B` (True), Held-out=`5/16` (`31.25%`)
-  - **`Qwen2.5-1.5B-Med-QLoRA (Q4_K_M) + med_knowledge + med_rationale_int8 + Cross-Encoder`:**
-    - **Acupuncture Case-Series MCQ:** **`(B) Case series [1]` (`True`)**
-    - **Held-out MedMCQA Accuracy:** **`7/16` (`43.75%`; `47.06%` overall `8/17`, `+75%` relative over original `25.0%` baseline)**
-    - **Throughput / Memory:** **`20.09–21.53 tokens/sec`**, **`2,385.11 MB` RSS** (`781 MB` leaner than `Phi-2 + reranker`, `100%` citation rate)
+## Done this session (2026-12-18) — completed takeover & verification (166 / 175)
+- Resumed after Claude hit its usage limit at `orchestrator`/`clinical-eval`/`api`/`app` (`23:14` local).
+- Fixed remaining gaps across implemented areas:
+  - `knowledge`: cleaned docstrings in `scripts/eval_pubmedqa.py` failing `KNW-003`; full `tests/test_knowledge.py` (`58/58`) passing.
+  - `app`: removed banned docstring word in `app.py` failing `APP-004`, placed `offline.apply_offline_env()` + `offline.maybe_enable_socket_guard()` before `import streamlit` (`OFL-003`), adjusted `tests/test_app.py` banned-name check for `TOL-007`.
+  - `cli`: updated `src/harness_lm/cli.py` (`ask`, `index`, `eval-medqa`, `info --json`, `serve`), `scripts/download_model.py` (`--tinyllama`, `--reranker`, `config.PINNED_SHA256` verification + delete on mismatch), `rag_pipeline.py`, and `tests/test_cli.py` (`CLI-001`..`CLI-011` pass; `CLI-012` marked `network`).
+  - `docs`: updated `README.md`, `docs/COMMANDS.md`, `docs/document_2_interview_masterclass.md`, and `tests/test_docs.py` (`DOC-001`..`DOC-005` pass `5/5`).
+  - `integration`: removed the 6 deprecated files (`src/harness_lm/api.py`, `src/harness_lm/orchestrator.py`, `src/harness_lm/dashboard_client.py`, `scripts/run_offline.{sh,ps1}`, `tests/test_dashboard.py`), centralized `llama_cpp` GPU probe in `edge_llm_engine.supports_gpu_offload()` and confidence checking in `RAGPipeline.check_confidence()` (`INT-002`), skipped absent optional `rationale_ft` in `harness/verify_local.py` (`TOL-006`), added `test_AST_005`, populated fake reranker files in `test_OFL_004`, and wrote `tests/test_integration.py` (`INT-001`..`INT-002`); all `13/13` integration checks pass.
+  - `local-model`: updated `tests/test_local_model.py` for `LLM-004`, `LLM-005`, `LLM-006`, and added `LLM-007`..`LLM-009`; verified `LLM-001`..`LLM-010` (`10/10`) with real Phi-2 GGUF (`offline-generate` `25.5 tok/s`).
+- Ran `bash harness/quality_gate.sh all --quick` after final edits -> `RESULT: PASS`.
 
----
+## Not done / next (requires network or GPU machine)
+- **`CLI-012` (`network`):** run `python -m pytest tests/test_cli.py -q --no-skips -k CLI_012` with internet access to verify Hugging Face metadata hashes against `config.PINNED_SHA256`.
+- **`GPU-001`..`GPU-008` (`gpu`):** on the GPU machine, run `python scripts/check_gpu.py`, `python harness/verify_local.py gpu`, `scripts/distill.py --device cuda`, `scripts/build_medical_datasets.py`, `scripts/preprocess_medqa.py`, `scripts/finetune_medqa.py --variant medqa` and `--variant rationale`, `scripts/finetune_qwen_qlora.py`, `scripts/export_qwen_gguf.py` (`LLAMA_CPP_TAG = b4600`), `scripts/eval_clinical_rag.py`, and `harness-lm eval-medqa --eval-split test`.
 
-## Verified Air-Gapped Runtime & Harness Telemetry (`HF_HUB_OFFLINE=1` + `offline_guard`)
+## Blockers
+- None on the CPU/dev machine (`fastapi`, `uvicorn`, `httpx`, `peft`, `accelerate`, `llama-cpp-python`, `onnxruntime`, `faiss`, `streamlit` all installed in `.venv`); `bitsandbytes` / CUDA PyTorch + network access are required only for `CLI-012` and `GPU-001`..`GPU-008`.
 
-- **Manifest (`models/manifest.json`):** `21 / 21` SHA-256 verified entries (`all_required_valid=True` in `2575.11 ms`).
-- **End-to-End `harness/verify_offline.py` (`qwen25_15b_med_q4`, `n_ctx=1024`):**
-  - `offline_guard_active=True`, `verified_assets=21`, `failures=[]`, exit code `0`.
-  - Retrieval latency: `3.58–6.13 ms`; Qwen TTFT: `1279.36–1446.10 ms`; Generation throughput: `21.71–22.29 tokens/sec`; Process RSS: `565.77 MB` (`<< 4096 MB`).
-  - `Q5_OOD_ABSTAIN`: `abstained=True`, `wall_ms=4.93 ms`, `ttft_ms=0.0`, `citations=0`.
-- **Dashboard & Launcher Fix + Full Offline Suite (`streamlit 1.68.0` / `starlette 1.10.0`):**
-  - Upgraded `streamlit` `1.58.0 -> 1.68.0` to fix Starlette `1.10.0` `SelectiveGZipMiddleware` `RuntimeError: Expected ASGI message 'http.response.start', but got 'http.response.body'`; verified `63/63` HTML static/font/JS assets return `200 OK` (with `Accept-Encoding: gzip`), WebSocket `/_stcore/stream` handshake succeeds, and live `POST /query` SSE on `med_knowledge` + `med_rationale_int8` + reranker returns `Final Answer: B Option [1]` at `21.16 tok/s` (`2124.80 MB` RSS).
-  - Wired `retriever_variant` (`auto (recommended)` -> `med_rationale_int8` for `med_knowledge`) + QLoRA/rationale artifacts tab in [app.py](file:///f:/harness_llm/app.py), `--corpus med_knowledge`/`--variant`/`--reranker` in [rag_pipeline.py](file:///f:/harness_llm/rag_pipeline.py), and loopback port-conflict preflight + `python -m streamlit` invocation in [scripts/run_offline.ps1](file:///f:/harness_llm/scripts/run_offline.ps1).
-  - Re-ran `ruff check`, `scripts/run_offline.ps1 -CheckOnly`, `rag_pipeline.py --corpus med_knowledge`, `harness/verify_offline.py`, and full `.venv\Scripts\pytest.exe tests\ -v`: **`34 passed, 4 subtests passed` (`141.26s`), `0` failures**.
-
----
-
-## Launch Commands
-
-- **Windows:** `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_offline.ps1`
-- **Linux / macOS:** `./scripts/run_offline.sh`
-- **Air-Gapped End-to-End Check:** `python harness/verify_offline.py`
+## Versions (`.venv` on dev machine, Windows Python 3.12.10)
+- `llama-cpp-python` 0.3.38 | `LLAMA_CPP_TAG` `b4600`
+- `fastapi` 0.168.1 | `uvicorn` 0.57.0 | `httpx` 0.29.0 | `pydantic` 2.14.4
+- `peft` 0.22.0 | `accelerate` 1.16.0 | `torch` 2.15.0+cpu
+- `onnxruntime` 1.32.0 | `faiss-cpu` 1.16.1 | `streamlit` 1.68.0 | `pytest` 9.2.0

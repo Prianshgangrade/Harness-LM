@@ -1,327 +1,286 @@
-"""Shared Pydantic v2 contracts and structured error types across HARNESS-LM modules."""
+"""Pydantic v2 request/response/report models shared by the orchestrator, the API, the CLI and the app (02 §13).
+
+Every model forbids unknown fields (`extra="forbid"`). Requests name corpora by registry key (`CorpusKey`), never by
+path (decision D29). `EdgeError.from_exception` is the single mapping from exceptions to structured error bodies and
+never leaks a traceback or the text of an unexpected exception.
+"""
 
 from __future__ import annotations
 
-from enum import Enum
-from typing import Any, Literal
+import re
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-RetrievalMode = Literal["hybrid", "semantic", "bm25"]
-IndexType = Literal["hnsw", "flat"]
-HardwareProfileName = Literal["standard_4gb", "compact_edge", "cpu_only"]
-AssetKind = Literal["onnx_int8", "tokenizer", "gguf_llm", "reranker", "faiss_index", "corpus"]
+from harness_lm.config import CORPUS_KEYS, CUSTOM_CORPUS_KEY_RE
+from harness_lm.errors import ErrorCode, HarnessError, json_safe
+
+__all__ = [
+    "DISCLAIMER",
+    "MAX_QUERY_CHARS",
+    "AssetReport",
+    "AssetStatus",
+    "Confidence",
+    "CorpusKey",
+    "EdgeError",
+    "HealthResponse",
+    "IndexTypeName",
+    "MetricsResponse",
+    "Passage",
+    "QueryTelemetry",
+    "RagQueryRequest",
+    "RagQueryResponse",
+    "RetrievalModeName",
+    "RetrievalTimings",
+    "RetrieveRequest",
+    "RetrieveResponse",
+    "Source",
+    "validate_corpus_key",
+]
+
+DISCLAIMER = "Disclaimer: for research and demo use only. Answers are not medical advice."
+# Default request query limit; the API additionally enforces edge_config.api.max_query_chars.
+MAX_QUERY_CHARS = 4096
+
+RetrievalModeName = Literal["hybrid", "semantic", "bm25"]
+IndexTypeName = Literal["hnsw", "flat"]
+
+_CUSTOM_KEY = re.compile(CUSTOM_CORPUS_KEY_RE)
 
 
-class ErrorCode(str, Enum):
-    """Deterministic edge runtime error codes."""
-
-    OFFLINE_POLICY_VIOLATION = "OFFLINE_POLICY_VIOLATION"
-    ASSET_MISSING = "ASSET_MISSING"
-    ASSET_CHECKSUM_MISMATCH = "ASSET_CHECKSUM_MISMATCH"
-    INDEX_CORRUPTED = "INDEX_CORRUPTED"
-    VRAM_BUDGET_EXCEEDED = "VRAM_BUDGET_EXCEEDED"
-    RAM_BUDGET_EXCEEDED = "RAM_BUDGET_EXCEEDED"
-    CONTEXT_OVERFLOW = "CONTEXT_OVERFLOW"
-    ENGINE_NOT_READY = "ENGINE_NOT_READY"
-    GENERATION_FAILED = "GENERATION_FAILED"
-    VALIDATION_ERROR = "VALIDATION_ERROR"
-
-
-class EdgeError(BaseModel):
-    """Typed cross-component failure payload."""
-
+class _Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+# ------------------------------------------------------------------------------------------------ errors
+class EdgeError(_Model):
+    """Structured error body of every API error response and SSE `error` event."""
 
     code: ErrorCode
     message: str
-    component: str
+    component: str = ""
     recoverable: bool = True
     details: dict[str, Any] = Field(default_factory=dict)
 
-
-class EdgeRuntimeError(RuntimeError):
-    """Exception wrapping a structured EdgeError payload."""
-
-    def __init__(self, error: EdgeError) -> None:
-        self.error = error
-        super().__init__(f"[{error.code.value}] ({error.component}) {error.message}")
-
-
-class HardwareProfile(BaseModel):
-    """Probed host compute, RAM, and VRAM budget."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    profile_name: HardwareProfileName
-    cpu_count: int = Field(ge=1)
-    total_ram_mb: float = Field(gt=0)
-    available_ram_mb: float = Field(ge=0)
-    cuda_available: bool
-    gpu_name: str | None = None
-    total_vram_mb: float = Field(ge=0)
-    free_vram_mb: float = Field(ge=0)
-    recommended_n_threads: int = Field(ge=1)
-    recommended_n_gpu_layers: int = Field(ge=0)
+    @classmethod
+    def from_exception(cls, exc: BaseException) -> EdgeError:
+        """HarnessError -> its fields; pydantic ValidationError -> VALIDATION_ERROR with details.errors;
+        anything else -> INTERNAL_ERROR with the fixed message "internal error" (no repr or traceback)."""
+        if isinstance(exc, HarnessError):
+            return cls(**exc.to_dict())
+        if isinstance(exc, ValidationError):
+            errors = [
+                {"loc": ".".join(str(part) for part in err.get("loc", ())), "msg": str(err.get("msg", ""))}
+                for err in exc.errors(include_url=False, include_input=False)
+            ]
+            return cls(
+                code=ErrorCode.VALIDATION_ERROR,
+                message="request validation failed",
+                component="validation",
+                recoverable=True,
+                details={"errors": json_safe(errors)},
+            )
+        return cls(code=ErrorCode.INTERNAL_ERROR, message="internal error", component="", recoverable=False)
 
 
-class AssetEntry(BaseModel):
-    """Single tracked local asset inside models/manifest.json."""
-
-    model_config = ConfigDict(extra="forbid")
+# ------------------------------------------------------------------------------------------------ assets
+class AssetStatus(_Model):
+    """Verification status of one loaded/configured asset (context/04 section 8)."""
 
     asset_id: str
-    kind: AssetKind
-    relative_path: str
-    sha256: str = Field(min_length=64, max_length=64)
-    size_bytes: int = Field(gt=0)
-    required: bool = True
-
-
-class AssetManifest(BaseModel):
-    """Cryptographic manifest file schema."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    schema_version: int = Field(default=1, ge=1)
-    generated_at_utc: str
-    assets: list[AssetEntry]
-
-
-class AssetStatus(BaseModel):
-    """Verification status for a single local asset."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    asset_id: str
+    path: str  # repository-relative POSIX path
     exists: bool
-    verified_sha256: bool
-    actual_size_bytes: int = Field(ge=0)
-    resolved_path: str
-    error: EdgeError | None = None
+    size_bytes: int = Field(0, ge=0)
+    in_manifest: bool = False
+    verified: bool = False  # size + SHA-256 matched a manifest entry
+    usable: bool = False  # may be loaded under the current verify/strict policy
+    code: ErrorCode | None = None
+    message: str = ""
 
 
-class AssetManifestReport(BaseModel):
-    """Aggregate verification report emitted by offline-asset-manager."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    offline_env_enforced: bool
+class AssetReport(_Model):
+    config_path: str
     manifest_path: str
-    all_required_valid: bool
-    hardware: HardwareProfile
+    manifest_present: bool
+    strict: bool
     assets: list[AssetStatus]
-    cold_start_verify_ms: float = Field(ge=0)
+    hardware: dict[str, Any]
+    llm: dict[str, Any]  # LLMChoice as a dict
+    offline_env: bool
+    socket_guard: bool
+    cold_start_ms: dict[str, float] = Field(default_factory=dict)
 
 
-class RetrieveRequest(BaseModel):
-    """Hybrid retriever query request."""
+# ------------------------------------------------------------------------------------------------ requests
+def validate_corpus_key(value: str) -> str:
+    """A registry key (`CORPUS_KEYS`) or a registered-custom key `custom-<12 hex>`; anything else (a path,
+    `../x.txt`, `C:/x.txt`) is rejected."""
+    if value in CORPUS_KEYS or _CUSTOM_KEY.fullmatch(value):
+        return value
+    raise ValueError(
+        f"corpus must be one of {list(CORPUS_KEYS)} or 'custom-<12 hex digits>' (a registry key, not a path)"
+    )
 
-    model_config = ConfigDict(extra="forbid")
 
-    query: str = Field(min_length=1, max_length=4096)
-    corpus_id: str = "medqa_val"
-    retriever_variant: Literal["medqa_ft_int8", "distilled_int8", "med_rationale_int8"] = "medqa_ft_int8"
-    mode: RetrievalMode = "hybrid"
-    index_type: IndexType = "hnsw"
-    top_k: int = Field(default=10, ge=1, le=50)
+CorpusKey = Annotated[str, AfterValidator(validate_corpus_key)]
+
+
+class _RetrievalFields(_Model):
+    query: str = Field(min_length=1, max_length=MAX_QUERY_CHARS)
+    corpus: CorpusKey | None = None  # None -> edge_config.retriever.default_corpus
+    encoder: str | None = None
+    mode: RetrievalModeName | None = None
+    index_type: IndexTypeName | None = None
+    top_k: int | None = Field(None, ge=1, le=50)
     use_reranker: bool = False
-    reranker_top_n: int = Field(default=3, ge=1, le=10)
-    rrf_k: int = Field(default=60, ge=1, le=200)
-    semantic_weight: float = Field(default=1.0, ge=0.0, le=5.0)
-    lexical_weight: float = Field(default=0.35, ge=0.0, le=5.0)
-    min_semantic_confidence: float = Field(default=0.40, ge=0.0, le=1.0)
+
+    @field_validator("query")
+    @classmethod
+    def _query_not_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("query must not be empty or whitespace")
+        return stripped
 
 
-class RetrievedPassage(BaseModel):
-    """Single scored candidate returned by hybrid-retriever."""
+class RetrieveRequest(_RetrievalFields):
+    """POST /retrieve body."""
 
-    model_config = ConfigDict(extra="forbid")
 
-    doc_id: int = Field(ge=0)
+class RagQueryRequest(_RetrievalFields):
+    """POST /query body (same retrieval constraints as RetrieveRequest)."""
+
+    max_tokens: int | None = Field(None, ge=16, le=1024)
+    temperature: float | None = Field(None, ge=0.0, le=1.5)
+    abstain: bool = True
+    stream: bool = False
+
+
+# ------------------------------------------------------------------------------------------------ retrieval
+class Passage(_Model):
     rank: int = Field(ge=1)
+    doc_id: int = Field(ge=0)
     text: str
     score: float
     semantic_score: float
-    bm25_score: float = Field(ge=0.0)
+    bm25_score: float
     rerank_score: float | None = None
-    retrieval_mode: RetrievalMode
+    retrieval_mode: str
 
 
-class ConfidenceAssessment(BaseModel):
-    """Retrieval confidence evaluation for abstention checks."""
-
-    model_config = ConfigDict(extra="forbid")
-
+class Confidence(_Model):
     confident: bool
     max_semantic_score: float
-    max_bm25_score: float = Field(ge=0.0)
-    threshold_used: float
+    max_bm25_score: float
+    query_term_coverage: float
     reason: str
 
 
-class RetrievalTimings(BaseModel):
-    """Stage latency breakdown for retrieval."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    encode_ms: float = Field(ge=0.0)
-    search_ms: float = Field(ge=0.0)
-    rerank_ms: float = Field(default=0.0, ge=0.0)
-    total_ms: float = Field(ge=0.0)
+class RetrievalTimings(_Model):
+    encode_ms: float = Field(0.0, ge=0.0)
+    search_ms: float = Field(0.0, ge=0.0)
+    rerank_ms: float = Field(0.0, ge=0.0)
+    total_ms: float = Field(0.0, ge=0.0)
 
 
-class RetrieveResponse(BaseModel):
-    """Typed output returned by hybrid-retriever."""
-
-    model_config = ConfigDict(extra="forbid")
-
+class RetrieveResponse(_Model):
     query: str
-    corpus_id: str
-    retriever_variant: str
-    index_type: IndexType
-    index_loaded_from_cache: bool
-    total_indexed_docs: int = Field(ge=0)
-    results: list[RetrievedPassage]
-    confidence: ConfidenceAssessment
+    corpus: str
+    corpus_label: str
+    corpus_fallback: bool
+    encoder: str
+    index_type: str
+    mode: str
+    num_documents: int = Field(ge=0)
+    loaded_from_cache: bool
+    cold: bool
+    passages: list[Passage]
+    confidence: Confidence
     timings: RetrievalTimings
+    warnings: list[str] = Field(default_factory=list)
 
 
-class LLMGenerateRequest(BaseModel):
-    """Typed inference payload for edge-llm-engine."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    prompt: str = Field(min_length=1)
-    max_tokens: int = Field(default=180, ge=1, le=512)
-    temperature: float = Field(default=0.0, ge=0.0, le=1.5)
-    top_p: float = Field(default=0.95, ge=0.0, le=1.0)
-    repeat_penalty: float = Field(default=1.1, ge=1.0, le=2.0)
-    stop: list[str] = Field(default_factory=lambda: ["<|endoftext|>", "Instruct:", "Output:"])
-    stream: bool = False
-
-
-class LLMStreamDelta(BaseModel):
-    """Single streaming generation token event."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    token: str
-    finished: bool = False
-    finish_reason: Literal["stop", "length", "aborted"] | None = None
-
-
-class LLMTimings(BaseModel):
-    """Token timing stats reported by edge-llm-engine."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    prompt_tokens: int = Field(ge=0)
-    completion_tokens: int = Field(ge=0)
-    prompt_eval_ms: float = Field(ge=0.0)
-    ttft_ms: float = Field(default=0.0, ge=0.0)
-    generation_ms: float = Field(ge=0.0)
-    tokens_per_sec: float = Field(default=0.0, ge=0.0)
-
-
-class LLMGenerateResponse(BaseModel):
-    """Typed output emitted by edge-llm-engine."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    model_id: str
-    text: str
-    finish_reason: Literal["stop", "length"]
-    timings: LLMTimings
-
-
-class Citation(BaseModel):
-    """Grounding source attribution linking an answer claim to a retrieved passage."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    ref_index: int = Field(ge=1)
+# ------------------------------------------------------------------------------------------------ RAG answers
+class Source(_Model):
+    index: int = Field(ge=1)  # the [n] of the passage in the prompt
     doc_id: int = Field(ge=0)
-    snippet: str
+    text: str
     semantic_score: float
     bm25_score: float
+    rerank_score: float | None = None
+    cited: bool = False
 
 
-class LatencyBreakdown(BaseModel):
-    """End-to-end RAG query stage latencies."""
+class QueryTelemetry(_Model):
+    """Per-request timings; engine fields come from edge_llm_engine.GenerationStats (ttft from request start)."""
 
-    model_config = ConfigDict(extra="forbid")
-
-    retrieval_ms: float = Field(ge=0.0)
-    rerank_ms: float = Field(default=0.0, ge=0.0)
-    prompt_pack_ms: float = Field(ge=0.0)
-    ttft_ms: float = Field(default=0.0, ge=0.0)
-    llm_generation_ms: float = Field(default=0.0, ge=0.0)
-    tokens_per_sec: float = Field(default=0.0, ge=0.0)
-    total_ms: float = Field(ge=0.0)
-
-
-class RagQueryRequest(BaseModel):
-    """End-to-end RAG orchestration input payload."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    query: str = Field(min_length=1, max_length=4096)
-    retrieval: RetrieveRequest = Field(default_factory=lambda: RetrieveRequest(query="placeholder"))
-    max_output_tokens: int = Field(default=180, ge=16, le=512)
-    temperature: float = Field(default=0.0, ge=0.0, le=1.5)
-    abstain_on_low_confidence: bool = True
-    stream: bool = False
+    cold: bool = False
+    encode_ms: float = Field(0.0, ge=0.0)
+    search_ms: float = Field(0.0, ge=0.0)
+    rerank_ms: float = Field(0.0, ge=0.0)
+    prompt_build_ms: float = Field(0.0, ge=0.0)
+    lock_wait_ms: float = Field(0.0, ge=0.0)
+    prompt_eval_ms: float = Field(0.0, ge=0.0)
+    ttft_ms: float = Field(0.0, ge=0.0)
+    generation_ms: float = Field(0.0, ge=0.0)
+    total_ms: float = Field(0.0, ge=0.0)
+    prompt_tokens: int = Field(0, ge=0)
+    completion_tokens: int = Field(0, ge=0)
+    tokens_per_s: float = Field(0.0, ge=0.0)
+    rss_mb: float = Field(0.0, ge=0.0)
+    peak_rss_mb: float = Field(0.0, ge=0.0)
 
 
-class RagQueryResponse(BaseModel):
-    """End-to-end grounded RAG output payload."""
-
-    model_config = ConfigDict(extra="forbid")
-
+class RagQueryResponse(_Model):
     query: str
-    answer: str
+    corpus: str
+    corpus_fallback: bool
+    model_id: str | None
+    answer: str  # the RAW model text (never rewritten), or the abstain message
     abstained: bool
-    confidence: ConfidenceAssessment
-    citations: list[Citation]
-    passages_used: int = Field(ge=0)
-    prompt_tokens_used: int = Field(ge=0)
-    n_ctx: int = Field(default=1024, ge=0)
-    model_id: str
-    latency: LatencyBreakdown
+    answer_empty: bool
+    model_cited: bool
+    cited_indices: list[int]
+    sources: list[Source]
+    confidence: Confidence
+    query_truncated: bool
+    passages_dropped: int = Field(ge=0)
+    finish_reason: str | None
+    telemetry: QueryTelemetry
+    warnings: list[str] = Field(default_factory=list)
+    disclaimer: str = DISCLAIMER
 
 
-class HealthResponse(BaseModel):
-    """Health report served by GET /health."""
+# ------------------------------------------------------------------------------------------------ service
+class HealthResponse(_Model):
+    status: Literal["ok", "degraded"]
+    mode: Literal["full", "retrieval_only"]
+    model_id: str | None
+    llm_reason: str
+    default_corpus: str
+    corpus_fallback: bool
+    loaded_indexes: dict[str, int]  # "<corpus>/<encoder>/<type>" -> documents
+    indexes_building: list[str]
+    confidence_calibrated: bool  # the default encoder/corpus pair has a calibrated entry
+    manifest_present: bool
+    strict: bool
+    offline_env: bool
+    socket_guard: bool
+    rss_mb: float = Field(ge=0.0)
+    peak_rss_mb: float = Field(ge=0.0)
+    cold_start_ms: dict[str, float] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
 
-    model_config = ConfigDict(extra="forbid")
 
-    status: Literal["ok", "degraded", "error"]
-    offline_mode: bool
-    active_profile: str
-    loaded_retriever: str
-    retriever_size_mb: float = Field(default=0.0, ge=0.0)
-    loaded_llm: str
-    llm_quantization: str = "Q4_K_M"
-    device_mode: str = "CPU"
-    n_ctx: int = Field(default=1024, ge=0)
-    loaded_corpora: dict[str, int]
-    process_rss_mb: float = Field(ge=0.0)
-    free_vram_mb: float = Field(ge=0.0)
-    total_vram_mb: float = Field(default=0.0, ge=0.0)
-    cold_start_ms: dict[str, float]
-
-
-class MetricsResponse(BaseModel):
-    """Telemetry metrics served by GET /metrics."""
-
-    model_config = ConfigDict(extra="forbid")
-
+class MetricsResponse(_Model):
     requests_total: int = Field(ge=0)
+    queries_total: int = Field(ge=0)
+    retrievals_total: int = Field(ge=0)
     abstentions_total: int = Field(ge=0)
     errors_total: int = Field(ge=0)
-    warm_latency_p50_ms: float = Field(ge=0.0)
-    warm_latency_p95_ms: float = Field(ge=0.0)
-    cold_start_total_ms: float = Field(ge=0.0)
-    process_rss_mb: float = Field(ge=0.0)
-    peak_vram_mb: float = Field(ge=0.0)
+    warm_query_ms: dict[str, Any]  # evaluation.latency_summary of warm totals
+    ttft_ms: dict[str, Any]
+    tokens_per_s: dict[str, Any]
+    cold_start_ms: dict[str, float] = Field(default_factory=dict)
+    rss_mb: float = Field(ge=0.0)
+    peak_rss_mb: float = Field(ge=0.0)

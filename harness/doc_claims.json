@@ -1,0 +1,100 @@
+{
+  "description": "Claims contradicted by the code or by committed artifacts (see results/historical/README.md; includes the antigravity-edge-v2 branch claims). DOC-002/DOC-004 fail if any pattern matches a line in scope, except (a) lines that contain the exact marker in `exempt_line_marker` and (b) lines under a Markdown heading matching `exempt_heading_regex` (until the next heading of the same or higher level). The word 'historical' alone does NOT exempt a line. Patterns are Python regular expressions. Human-owned: propose changes, do not edit to make a test pass.",
+  "scope": {
+    "include": [
+      "docs/*.md",
+      "README.md"
+    ],
+    "exclude": [
+      "docs/archive/"
+    ]
+  },
+  "claims": [
+    {
+      "pattern": "(?i)re-?rank\\w*\\s+(improved|improves|boosted|boosts|increased)",
+      "why": "Committed n=20 run showed re-ranking at 30% vs 40% top-3; no valid evidence of improvement."
+    },
+    {
+      "pattern": "(?i)C\\+\\+\\s+(inference\\s+)?backend",
+      "why": "Project is Python calling llama-cpp-python bindings; no custom C++ backend."
+    },
+    {
+      "pattern": "(?i)\\bQNN\\b",
+      "why": "No QNN execution-provider path exists in the code."
+    },
+    {
+      "pattern": "21\\.82\\s?MB",
+      "why": "Mixed units; sizes are reported in MB = 1e6 bytes (22.9 MB)."
+    },
+    {
+      "pattern": "(?i)python\\s*3\\.9",
+      "why": "Supported range is Python 3.10-3.12."
+    },
+    {
+      "pattern": "0\\.5339",
+      "why": "Distillation MRR came from the training-test split and the shipped model was the last (worse) epoch."
+    },
+    {
+      "pattern": "0\\.1579|0\\.3572|0\\.1498|0\\.3328|0\\.3336|0\\.1463|0\\.3071|94\\.9\\s?%|96\\.8\\s?%",
+      "why": "MedQA numbers from the leaky / unbacked pre-fix pipeline."
+    },
+    {
+      "pattern": "(?i)\\b289(\\.0+)?\\s?ms\\b|\\b3\\.13\\s?ms\\b",
+      "why": "Single cold-start timing on an 8-document corpus with a mis-pooled teacher."
+    },
+    {
+      "pattern": "(?i)msmarco[-_ ]passage/nano",
+      "why": "Not a valid ir_datasets id; training used NFCorpus."
+    },
+    {
+      "pattern": "43\\.75\\s?%|47\\.06\\s?%|\\b7\\s?/\\s?16\\b|\\b8\\s?/\\s?17\\b",
+      "why": "antigravity clinical eval: n=16 non-random reused MedMCQA items, a hand-picked leaked acupuncture item, label-substring scoring; no CI."
+    },
+    {
+      "pattern": "(?i)\\+\\s?75\\s?%|75\\s?%\\s+relative",
+      "why": "Relative-improvement percentages are not reported (context/04 section 11); the underlying run was invalid."
+    },
+    {
+      "pattern": "(?i)acupuncture",
+      "why": "Hand-picked evaluation item answered by a reference card written for it and paraphrased 6x in the SFT data (leakage)."
+    },
+    {
+      "pattern": "(?i)clinical_improvement_eval",
+      "why": "antigravity results file produced by the leaky, mis-scored clinical eval; replaced by results/clinical_rag_eval.json."
+    },
+    {
+      "pattern": "0\\.1511|0\\.3119|0\\.1100|0\\.0480|\\b1,?145\\s+quer",
+      "why": "antigravity MedQA retriever numbers: val used for selection (and leaked into training), not produced by the fixed pipeline."
+    },
+    {
+      "pattern": "\\b23\\s?/\\s?23\\b",
+      "why": "antigravity features.json F01-F23 claims were only true on the author's machine (GGUF/asset paths that do not exist elsewhere)."
+    },
+    {
+      "pattern": "(?i)verified\\s+air-?gapped|100\\s?%\\s+(offline|air-?gapped)|air-?gapped\\s+verified",
+      "why": "A socket-patching test guard cannot verify an air gap; only an OS-level firewall/disconnected machine can."
+    },
+    {
+      "pattern": "(?i)100\\s?%\\s+(citation|cited|grounded|grounding)",
+      "why": "antigravity orchestrator appended '[1]' / substituted passage text, so citation coverage was fabricated; answers are now returned raw."
+    },
+    {
+      "pattern": "(?i)0\\.53\\s+MRR",
+      "why": "Same invalid distillation number as 0.5339 (training-test split, last-epoch export)."
+    },
+    {
+      "pattern": "(?i)(peak|max(imum)?)\\s+RSS[^.\\n]*\\b(3\\.29|2\\.51)\\s?G",
+      "why": "antigravity RSS figures were measured after close / in a different process; not reproducible."
+    },
+    {
+      "pattern": "(?i)\\bverified\\b[^.\\n]{0,40}\\b(authentic|signed|signature)",
+      "why": "The asset manifest is an integrity record since bundling (generated from disk, writable by the same user), not a signature or authenticity proof (context/04 section 8)."
+    },
+    {
+      "pattern": "(?i)pqa_labeled[^.\\n]{0,60}\\b(open-domain|knowledge corpus)",
+      "why": "pqa_labeled is the PubMedQA evaluation set; eval_pubmedqa is reading comprehension over its own contexts, never an open-domain/knowledge-corpus result."
+    }
+  ],
+  "exempt_line_marker": "(historical, invalid:",
+  "exempt_heading_regex": "^#{1,6}\\s.*\\bHistorical\\b"
+}

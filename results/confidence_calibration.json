@@ -1,0 +1,135 @@
+{
+  "schema": "harness-lm.results.v1",
+  "created_utc": "2026-12-18T17:25:12Z",
+  "provenance": {
+    "command": "python scripts/calibrate_confidence.py --encoder distilled --corpus medqa-memory",
+    "git_commit": "7d09f725ef4f9af143d03c9cab0187658e819012",
+    "python": "3.12.10",
+    "platform": "Windows-2022Server-10.0.20348-SP0",
+    "encoder": {
+      "key": "distilled",
+      "onnx_sha256": "1801641bae092f2b",
+      "max_length": 256
+    },
+    "generator": null,
+    "packages": {
+      "numpy": "2.5.5",
+      "onnxruntime": "1.32.0",
+      "faiss": "1.16.1",
+      "tokenizers": "0.23.3",
+      "llama_cpp": "0.3.38"
+    }
+  },
+  "medqa_ft/medqa-memory-demo": {
+    "encoder": "medqa_ft",
+    "corpus": "medqa-memory-demo",
+    "calibration_index_documents": 636,
+    "off_domain": {
+      "n": 44,
+      "confident": 0
+    },
+    "in_domain": {
+      "source": "medqa_train_holdout",
+      "n": 200,
+      "confident": 184,
+      "rate": 0.92,
+      "ci95": [
+        0.8740095102048769,
+        0.9501598448237337
+      ]
+    },
+    "chosen": {
+      "min_semantic": 0.56,
+      "min_bm25": 40.0,
+      "min_coverage": 1.0
+    },
+    "defaults_result": {
+      "off_domain_confident": 31,
+      "in_domain_rate": 1.0
+    }
+  },
+  "medqa_ft/medqa-memory": {
+    "encoder": "medqa_ft",
+    "corpus": "medqa-memory",
+    "calibration_index_documents": 9174,
+    "off_domain": {
+      "n": 44,
+      "confident": 0
+    },
+    "in_domain": {
+      "source": "medqa_train_holdout",
+      "n": 200,
+      "confident": 200,
+      "rate": 1.0,
+      "ci95": [
+        0.9811539940816791,
+        1.0
+      ]
+    },
+    "chosen": {
+      "min_semantic": 0.59,
+      "min_bm25": 40.0,
+      "min_coverage": 1.0
+    },
+    "defaults_result": {
+      "off_domain_confident": 41,
+      "in_domain_rate": 1.0
+    }
+  },
+  "distilled/medqa-memory-demo": {
+    "encoder": "distilled",
+    "corpus": "medqa-memory-demo",
+    "calibration_index_documents": 636,
+    "off_domain": {
+      "n": 44,
+      "confident": 0
+    },
+    "in_domain": {
+      "source": "medqa_train_holdout",
+      "n": 200,
+      "confident": 200,
+      "rate": 1.0,
+      "ci95": [
+        0.9811539940816791,
+        1.0
+      ]
+    },
+    "chosen": {
+      "min_semantic": 0.7,
+      "min_bm25": 40.0,
+      "min_coverage": 1.0
+    },
+    "defaults_result": {
+      "off_domain_confident": 39,
+      "in_domain_rate": 1.0
+    }
+  },
+  "distilled/medqa-memory": {
+    "encoder": "distilled",
+    "corpus": "medqa-memory",
+    "calibration_index_documents": 9174,
+    "off_domain": {
+      "n": 44,
+      "confident": 0
+    },
+    "in_domain": {
+      "source": "medqa_train_holdout",
+      "n": 200,
+      "confident": 200,
+      "rate": 1.0,
+      "ci95": [
+        0.9811539940816791,
+        1.0
+      ]
+    },
+    "chosen": {
+      "min_semantic": 0.74,
+      "min_bm25": 40.0,
+      "min_coverage": 1.0
+    },
+    "defaults_result": {
+      "off_domain_confident": 40,
+      "in_domain_rate": 1.0
+    }
+  }
+}

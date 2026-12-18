@@ -1,65 +1,49 @@
-"""Offline Asset Manager package: config, hardware budgets, and SHA-256 manifest verification."""
+"""Offline asset manager: edge config, SHA-256 manifest verification, torch-free hardware probe and model selection
+(context/02 section 8)."""
 
-from harness_lm.contracts import (
-    AssetEntry,
-    AssetManifest,
-    AssetManifestReport,
-    AssetStatus,
-    EdgeError,
-    EdgeRuntimeError,
-    ErrorCode,
-    HardwareProfile,
-)
-from harness_lm.offline_asset_manager.config import (
-    ApiSettings,
+from harness_lm.offline_asset_manager.edge_config import (
+    ConfidenceThresholds,
     EdgeConfig,
-    HardwareSettings,
-    LLMModelConfig,
-    LLMSettings,
-    OfflineSettings,
-    RerankerSettings,
-    RetrieverSettings,
-    RetrieverVariantConfig,
-    enforce_offline_env,
-    find_project_root,
+    default_edge_config_yaml,
     load_edge_config,
-    verify_offline_env_active,
 )
-from harness_lm.offline_asset_manager.hardware import probe_hardware
-from harness_lm.offline_asset_manager.manager import OfflineAssetManager
+from harness_lm.offline_asset_manager.hardware import (
+    GpuInfo,
+    HardwareReport,
+    gpu_layers_for,
+    parse_nvidia_smi,
+    probe_gpu,
+    probe_hardware,
+)
+from harness_lm.offline_asset_manager.manager import LLMChoice, OfflineAssetManager
 from harness_lm.offline_asset_manager.manifest import (
-    compute_sha256,
+    AssetVerifier,
+    Manifest,
+    ManifestEntry,
+    entry_for,
     load_manifest,
-    verify_manifest,
+    sha256_file,
     write_manifest,
 )
 
 __all__ = [
-    "ApiSettings",
-    "AssetEntry",
-    "AssetManifest",
-    "AssetManifestReport",
-    "AssetStatus",
+    "AssetVerifier",
+    "ConfidenceThresholds",
     "EdgeConfig",
-    "EdgeError",
-    "EdgeRuntimeError",
-    "ErrorCode",
-    "HardwareProfile",
-    "HardwareSettings",
-    "LLMModelConfig",
-    "LLMSettings",
+    "GpuInfo",
+    "HardwareReport",
+    "LLMChoice",
+    "Manifest",
+    "ManifestEntry",
     "OfflineAssetManager",
-    "OfflineSettings",
-    "RerankerSettings",
-    "RetrieverSettings",
-    "RetrieverVariantConfig",
-    "compute_sha256",
-    "enforce_offline_env",
-    "find_project_root",
+    "default_edge_config_yaml",
+    "entry_for",
+    "gpu_layers_for",
     "load_edge_config",
     "load_manifest",
+    "parse_nvidia_smi",
+    "probe_gpu",
     "probe_hardware",
-    "verify_manifest",
-    "verify_offline_env_active",
+    "sha256_file",
     "write_manifest",
 ]

@@ -1,282 +1,144 @@
 # HARNESS-LM: What Am I Building and Why?
 
-> **Purpose of this document:** Understand the project architecture in plain English — what you're building, why you need two separate models, how much memory it actually uses, and whether it can run on real edge devices.
+> [!IMPORTANT]
+> **Status: metrics are pending regeneration with the fixed pipeline.** Current measured numbers are in the
+> top-level `README.md` (Results) and `results/*.json`; pre-fix numbers and why they are invalid are in
+> `results/historical/README.md`. Sizes below are file sizes (MB = 10^6 bytes); memory figures marked
+> "estimate" are back-of-the-envelope arithmetic, not measurements.
+
+**Purpose:** understand the architecture in plain English — what the system does, why there are two separate
+models, what it costs in disk and memory, and where it could run.
 
 ---
 
-# Part 1: What Is This Project?
+# Part 1: What is this project?
 
-## The One-Liner
-
-**HARNESS-LM is an "Offline Google + ChatGPT" for medical questions, running entirely on a laptop with no internet.**
-
-## The Two-Step Process
-
-Think about what happens when you Google a medical question:
+**HARNESS-LM is an offline "search engine + answer writer" for medical questions that runs on a CPU, with no
+network after setup.** It is a research/demo system: answers are not medical advice.
 
 ```
 YOU: "What causes mitral stenosis?"
 
-STEP 1 — GOOGLE SEARCH (Retrieval):
-   Google searches billions of documents and finds the top 3 relevant pages.
+STEP 1 — RETRIEVAL (the "search engine")
+   The INT8 MiniLM student encodes the question; FAISS (semantic) and BM25 (lexical) each rank the corpus;
+   Reciprocal Rank Fusion merges the two rankings with equal weights; optionally a cross-encoder re-ranks.
 
-STEP 2 — YOU READ & ANSWER (Generation):
-   You read those 3 pages and formulate an answer in your own words.
+STEP 2 — CONFIDENCE GATE
+   If the evidence is weak (best cosine < 0.40 and no strong lexical match covering the question's terms),
+   the system says "Insufficient evidence in the indexed corpus …" and stops.
+
+STEP 3 — GENERATION (the "answer writer")
+   Phi-2 (2.7B, 4-bit GGUF via llama-cpp-python) reads the passages that fit its context window and answers.
 ```
 
-Your project does **exactly the same thing** — but entirely offline, on your laptop:
-
-```
-YOU: "What causes mitral stenosis?"
-
-STEP 1 — MiniLM Retriever + FAISS & BM25 Hybrid Vector Store (your "Google Search"):
-   Encodes your question and runs Hybrid search (FAISS HNSW/Flat semantic similarity
-   + Okapi BM25 lexical matching fused via Reciprocal Rank Fusion).
-   Finds top relevant passages (with low-confidence guarding).
-
-STEP 2 — Phi-2 Generator (your "ChatGPT"):
-   Reads those 3 passages.
-   Writes a human-readable answer in English.
-```
-
-This two-step pattern is called **RAG — Retrieval-Augmented Generation**.
-
----
-
-## Why RAG? Why Not Just Use the LLM Directly?
+This pattern is **RAG — Retrieval-Augmented Generation**.
 
 | Approach | Problem |
 |---|---|
-| **LLM alone (no retrieval)** | The LLM hallucinates — it makes up facts because it has no source documents to reference. Dangerous for medical questions. |
-| **Retrieval alone (no LLM)** | You get raw passages but no synthesized answer. The user has to read and interpret 10 documents themselves. |
-| **RAG (Retrieval + Generation)** ✅ | The retriever grounds the LLM in real documents. The LLM generates a readable answer. Accuracy + usability. |
+| LLM alone | No sources; it can make up facts. |
+| Retrieval alone | You get passages, not an answer — but this is still useful, so HARNESS-LM falls back to it when Phi-2 is not installed. |
+| RAG + abstention | Answers are grounded in retrieved passages, and the system declines when retrieval finds nothing relevant. |
+
+Whether retrieval actually *helps* Phi-2 on MedQA is measured, not assumed: `harness-lm eval-medqa` compares
+each retrieval configuration with a closed-book baseline using a paired McNemar test
+(`results/medqa_rag_eval.json`).
 
 ---
 
-# Part 2: Why Two Separate Models?
+# Part 2: Why two separate models?
 
-## They Do Fundamentally Different Jobs
-
-| | Retriever (MiniLM) | Generator (Phi-2) |
+| | Retriever (MiniLM student) | Generator (Phi-2) |
 |---|---|---|
-| **Job** | "Find me the right documents" | "Read the documents and write me an answer" |
-| **Analogy** | A librarian who finds the right book | A doctor who reads the book and explains it to you |
-| **Input → Output** | Text → a number (similarity score) | Text → more text (English sentences) |
-| **Needs to be** | Fast (documents pre-indexed in FAISS; only query runs at search time) | Smart (needs reasoning, grammar, medical knowledge) |
-| **Size** | Small is enough (22M params → 22 MB) | Must be large to write coherently (2.7B params → 1.7 GB) |
+| Job | Map text to a 384-d unit vector so similar texts are close | Read passages and write text |
+| Input → output | Text → vector (cosine similarity = relevance) | Prompt → tokens |
+| Runs | Once per query (corpus is pre-encoded and indexed) | Token by token |
+| Compression | Distillation (335M → 22.7M parameters) + INT8 ONNX | 4-bit GGUF quantization |
+| File | ~23 MB INT8 ONNX | ~1.79 GB `phi-2.Q4_K_M.gguf` |
 
-**You cannot use one model for both jobs:**
-- A retriever can find documents but **cannot write** an answer
-- An LLM can write answers but **hallucinates** without source documents
-- RAG combines both: accurate retrieval + natural language generation
+## Where distillation fits
 
----
-
-## Where Does Distillation Fit?
-
-**Distillation only applies to the retriever. It has nothing to do with Phi-2.**
+Distillation applies **only to the retriever**.
 
 ```
-╔══════════════════════════════════════════════════════════════════╗
-║  TRAINING PHASE (happens on your laptop, one time)              ║
-║                                                                  ║
-║  Teacher: BGE-Large (335M params, 1024-d embeddings)             ║
-║       │                                                          ║
-║       │  Knowledge Distillation                                  ║
-║       │  (L2 alignment → Contrastive learning)                   ║
-║       ▼                                                          ║
-║  Student: MiniLM (22M params, 384-d embeddings)                  ║
-║       │                                                          ║
-║       │  ONNX Export + INT8 Quantization                         ║
-║       ▼                                                          ║
-║  Final Retriever: 22 MB ONNX file                                ║
-║                                                                  ║
-║  ⚠️  The teacher is THROWN AWAY after training.                   ║
-║      It is NEVER used in the deployed pipeline.                  ║
-╚══════════════════════════════════════════════════════════════════╝
+TRAINING (one-off, GPU machine)
+  Teacher: BAAI/bge-large-en-v1.5 (335M, 1024-d; CLS pooling + query instruction)
+     │  phase 1: relational KD (match the teacher's in-batch query→passage score distributions)
+     │  phase 2: contrastive MNRL with teacher-mined hard negatives + KD
+     │  select on NFCorpus dev → restore best → report once on NFCorpus test
+     ▼
+  Student: all-MiniLM-L6-v2 (22.7M, 384-d, mean pooling)
+     │  fine-tune on MedQA train (question → correct answer), select on a 10% train holdout
+     ▼
+  ONNX export (opset 17) → parity check → dynamic INT8 (QInt8, per-channel, pre-processed) → ~23 MB
+  The teacher is not used at inference time.
 
-╔══════════════════════════════════════════════════════════════════╗
-║  INFERENCE PIPELINE (what actually runs when you ask a question) ║
-║                                                                  ║
-║  Query: "What causes mitral stenosis?"                           ║
-║       │                                                          ║
-║       ▼                                                          ║
-║  [1] MiniLM Student (21.8 MB, INT8 ONNX) ← distilled + MedQA FT ║
-║       │  encodes query → Hybrid FAISS HNSW + BM25 RRF (~3.1 ms)   ║
-║       ▼                                                          ║
-║  [2] Cross-Encoder Re-ranker (80 MB)                             ║
-║       │  re-ranks top 10 → picks best 3 (50ms)                   ║
-║       ▼                                                          ║
-║  [3] Phi-2 LLM (1.7 GB, 4-bit GGUF) ← completely separate      ║
-║       │  reads 3 passages → writes answer (2-3 seconds)          ║
-║       ▼                                                          ║
-║  Answer: "Mitral stenosis is most commonly caused by..."         ║
-║                                                                  ║
-║  ⚠️  NO teacher model anywhere. NO internet needed.              ║
-╚══════════════════════════════════════════════════════════════════╝
+INFERENCE (any CPU)
+  query → [INT8 student] → [FAISS + BM25, RRF] → [cross-encoder, optional] → [confidence gate]
+        → [Phi-2 Q4_K_M, optional] → answer + passages + timings
 ```
 
-### "But the generator (2.7B) is bigger than the teacher (335M) — doesn't that defeat the purpose?"
-
-**No.** This is the key insight:
-
-- The **teacher (335M)** was a large *retriever* — it was too big/slow for *retrieval*, where you need to process every document quickly. We distilled it into a tiny 22M student to make retrieval fast.
-- **Phi-2 (2.7B)** is a *generator* — it's a completely different model for a completely different task. Generation requires much more knowledge (grammar, reasoning, world knowledge) than retrieval.
-- They serve **different purposes** and are compressed using **different strategies**:
-  - Retriever: Knowledge Distillation (335M → 22M) + INT8 quantization
-  - Generator: INT4 quantization (2.7B → 1.7 GB) + memory-mapped loading
-
-**The distillation was about making the retriever edge-viable. The generator was already edge-viable via 4-bit quantization.**
+"Isn't Phi-2 (2.7B) bigger than the teacher (335M)?" Yes, and that is fine: they do different jobs. The
+teacher was too heavy *for retrieval*, which encodes every corpus passage and every query; distillation made
+that cheap. The generator is compressed differently (4-bit weights) because its cost is per generated token.
 
 ---
 
-# Part 3: Actual Memory & VRAM Requirements
+# Part 3: Disk and memory
 
-## Your Actual Model File Sizes (from your project)
+## Files
 
-| Component | File | Disk Size |
+| Component | Path | Size |
 |---|---|---|
-| Student Retriever (FP32 ONNX) | `student_encoder.onnx` | 86.2 MB |
-| Student Retriever (INT8 ONNX) ✅ | `medqa_student_quantized.onnx` / `student_encoder_quantized.onnx` | 21.8 MB |
-| Phi-2 Generator (4-bit GGUF) | `phi-2.Q4_K_M.gguf` | 1.66 GB |
-| Cross-Encoder Re-ranker | downloaded from HuggingFace | ~80 MB |
-| **TOTAL on disk** | | **~1.86 GB** |
+| MedQA student, INT8 ONNX | `outputs/medqa_student_quantized.onnx` | 22,877,618 bytes (~22.9 MB) |
+| Distilled student, INT8 ONNX | `outputs/harness_lm/student_onnx/student_encoder_quantized.onnx` | ~22.9 MB |
+| Phi-2 generator | `models/phi-2.Q4_K_M.gguf` (downloaded) | ~1.79 GB |
+| Cross-encoder (optional) | `models/cross-encoder-ms-marco-MiniLM-L-6-v2/` (downloaded) | tens of MB |
 
-> Note: The teacher model (BGE-Large, ~1.3 GB) is NOT included — it's only used during training.
+FP32 ONNX sizes are recorded in `outputs/artifact_sizes.json` when the training scripts are re-run (FP32 files
+are not committed).
 
-## Runtime Memory Breakdown
+## Memory (estimates)
 
-### What's in RAM (System Memory)?
+- **Phi-2 KV cache** at `n_ctx = 2048` (32 layers, hidden size 2560, FP16 K and V):
+  `2 × 32 × 2048 × 2560 × 2 bytes ≈ 671 MB` — usually the largest single allocation.
+- **Phi-2 weights** are memory-mapped; the resident set grows as pages are touched.
+- **INT8 encoder + FAISS/BM25** for a corpus of ~10k passages: small (tens of MB).
+- **Cross-encoder** pulls in PyTorch; skipping re-ranking avoids that dependency entirely.
 
-| Component | RAM Usage | Notes |
-|---|---|---|
-| Python + libraries | ~300 MB | PyTorch, transformers, ONNX Runtime, etc. |
-| ONNX Runtime (INT8 student) | ~50 MB | INT8 model + arena allocator for activations |
-| Cross-Encoder (PyTorch, FP32) | ~350 MB | Full model loaded for re-ranking |
-| Phi-2 (mmap'd GGUF) | ~200-400 MB working set | Only actively-used pages loaded; full file is 1.66 GB |
-| KV-Cache (Phi-2, n_ctx=2048) | ~655 MB | Pre-allocated FP16 buffer for generation |
-| FAISS + BM25 Hybrid Store | <1–2 MB | Dense unit vectors + in-memory Okapi BM25 inverted index (persisted to disk) |
-| **TOTAL RAM (peak)** | **~1.6–1.8 GB** | |
-
-### What's in VRAM (GPU Memory)?
-
-In your current pipeline, **the inference runs almost entirely on CPU**:
-
-| Component | VRAM Usage | Notes |
-|---|---|---|
-| ONNX Runtime student | 0 MB | Runs on CPU EP |
-| Cross-Encoder | 0 MB | Explicitly set to `device="cpu"` |
-| Phi-2 via llama.cpp | 0 MB | Runs on CPU with mmap |
-| **TOTAL VRAM at inference** | **~0 MB** | |
-
-> **Important:** Your inference pipeline currently uses **zero VRAM**. It runs entirely on CPU. VRAM is only needed during the training/distillation phase (~2.8 GB for the student + activations + optimizer).
-
-### Training vs. Inference Memory
-
-| Phase | VRAM Needed | RAM Needed |
-|---|---|---|
-| **Training (distillation)** | ~2.8 GB (student + activations) | ~4 GB (teacher on CPU + data) |
-| **Inference (RAG pipeline)** | ~0 GB (all on CPU) | ~1.6-1.8 GB |
+Inference uses no GPU by default. `HARNESS_LM_N_GPU_LAYERS` can offload Phi-2 layers when a CUDA build of
+llama.cpp is installed; training is the only step that needs a GPU.
 
 ---
 
-# Part 4: Can This Run on Real Edge Devices?
+# Part 4: Where could it run?
 
-## Honest Assessment
+| Device | Feasible? | What would change |
+|---|---|---|
+| Laptop / desktop CPU | Yes — the supported target | Nothing |
+| Small x86/ARM box with a few GB RAM | Likely | Lower `n_ctx`, skip re-ranking |
+| Phone-class device | Retriever yes; Phi-2 tight | Smaller generator, native app; untested here |
+| Microcontroller | No | — |
 
-### ✅ What Works Right Now (Your Laptop)
-
-Your pipeline runs entirely locally on your laptop with:
-- **0 GB VRAM** needed (everything on CPU)
-- **~1.6-1.8 GB RAM** working set
-- **~1.86 GB disk** for all models
-- No internet required
-
-### ⚠️ Edge Device Feasibility — It Depends on the Device
-
-| Device Category | RAM | CPU | Can It Run? | What Needs to Change |
-|---|---|---|---|---|
-| **Laptop / Desktop** | 8-32 GB | x86 multi-core | ✅ Yes — runs now | Nothing |
-| **Medical Kiosk / Industrial PC** | 4-16 GB | x86/ARM | ✅ Yes | Reduce n_ctx from 2048 → 512 |
-| **Raspberry Pi 5** | 4-8 GB | ARM Cortex-A76 | ⚠️ Barely | Very slow (~30-60s per query), swap Phi-2 for TinyLlama 1.1B |
-| **Smartphone (8 GB RAM)** | 8 GB (shared) | ARM + NPU | ⚠️ Possible | Need native app, QNN EP for NPU, smaller LLM |
-| **Smartphone (4 GB RAM)** | 4 GB (shared) | ARM | ❌ Too tight | Phi-2 KV-cache alone needs 655 MB; need much smaller LLM |
-| **Microcontroller / IoT** | 256 MB-1 GB | ARM Cortex-M | ❌ No | Cannot run transformer models |
-
-### The Bottleneck is Phi-2, Not the Retriever
-
-The retriever is already edge-ready:
-- **22 MB model** — fits on any device
-- **3ms latency** — fast on any CPU
-- **<50 MB RAM** — trivial
-
-The blocker for smaller edge devices is Phi-2:
-- **1.66 GB on disk** — tight for phones
-- **655 MB KV-cache** — at n_ctx=2048
-- **2-3 second generation** — on a modern laptop CPU
-
-### What You'd Change for True Edge (Phone / Kiosk)
-
-| Change | Impact |
-|---|---|
-| **Swap Phi-2 (2.7B) for TinyLlama (1.1B)** | You already have `tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf` (638 MB) in your `models/` folder! |
-| **Reduce n_ctx from 2048 → 512** | KV-cache drops from 655 MB → ~160 MB |
-| **Use QNN Execution Provider** | Offload INT8 retriever to Snapdragon NPU for 5-10× speedup |
-| **Skip the cross-encoder re-ranker** | Saves ~350 MB RAM, removes PyTorch dependency entirely |
-| **Use ONNX Runtime Mobile** | Stripped-down ORT without PyTorch — ~10 MB library |
-
-### Edge-Optimized Pipeline (Hypothetical)
-
-```
-Component                    Disk        RAM (working set)
-─────────────────────────────────────────────────────────
-MiniLM INT8 (ONNX)           22 MB       ~50 MB
-TinyLlama 1.1B (4-bit GGUF)  638 MB      ~150 MB (mmap)
-KV-Cache (n_ctx=512)          -           ~60 MB
-ONNX Runtime Mobile           10 MB       ~20 MB
-─────────────────────────────────────────────────────────
-TOTAL                         ~670 MB     ~280 MB
-```
-
-**This would comfortably run on any device with 1+ GB RAM.**
+The retriever is the easy part; the generator dominates disk, memory and latency. Nothing in this repository
+has been deployed or measured on a phone or an NPU; treat those rows as design reasoning, not results.
 
 ---
 
-# Part 5: How to Explain This in an Interview
+# Part 5: How to explain it in an interview
 
-## The 30-Second Version
+**30 seconds:** "I built an offline medical Q&A system that runs on a CPU. A small retriever finds relevant
+passages with hybrid semantic + keyword search; a confidence gate refuses to answer when nothing relevant is
+found; a 4-bit Phi-2 writes the answer. The retriever is a 22.7M-parameter student distilled from a 335M BGE
+teacher and quantized to INT8, about 23 MB. I spent as much effort on honest evaluation — no train/test
+leakage, closed-book baselines, confidence intervals — as on the models."
 
-> "I built an offline medical Q&A system that runs entirely on a laptop — no cloud, no internet. It works in two steps: a tiny retriever model finds relevant medical documents, then a small language model reads them and writes an answer.
->
-> The challenge was making both models small enough for edge devices. I used two different compression strategies: for the retriever, I used knowledge distillation — training a small 22-million-parameter model to mimic a large 335-million-parameter teacher, then quantizing it to INT8 at just 22 megabytes. For the generator, I used 4-bit quantization and memory-mapped loading to run a 2.7-billion-parameter model from just 1.7 gigabytes on disk."
+**Soundbites**
+1. Two models, two jobs: the retriever ranks, the generator writes.
+2. Two compression strategies: distillation + INT8 for the retriever, 4-bit weights for the generator.
+3. The teacher is training-only.
+4. Retrieval-only fallback: no Phi-2, still useful.
+5. Every quoted number has a JSON file, a split and an n behind it.
 
-## The Key Soundbites to Memorize
-
-1. **"Two models, two jobs"** — Retriever finds documents, Generator writes answers. Completely separate.
-2. **"Two compression strategies"** — Distillation for the retriever (335M → 22M), 4-bit quantization for the generator.
-3. **"The teacher is discarded after training"** — It only exists to teach the student. It never runs in production.
-4. **"The whole pipeline runs on CPU"** — Zero VRAM needed at inference time.
-5. **"Under 2 GB total"** — All models combined fit in under 2 GB of disk and 1.8 GB of RAM.
-
-## If Asked: "Why Not Distill the Generator Too?"
-
-> "Because there's no viable distillation target. You'd need to distill from a 70B+ parameter teacher into a smaller student LLM, which requires thousands of GPU-hours and massive datasets. 4-bit quantization achieves a similar goal — shrinking Phi-2 from 10.8 GB to 1.7 GB — without any training at all. It's the right compression tool for autoregressive models where the output is discrete tokens rather than continuous embeddings."
-
-## If Asked: "Can This Actually Run on a Phone?"
-
-> "The retriever — absolutely, it's 22 MB and runs in 3ms. The generator is the bottleneck — Phi-2 at 1.7 GB is too large for phones with 4 GB RAM. But I already have TinyLlama 1.1B in the project at 638 MB, and with n_ctx reduced to 512, the whole pipeline would fit in ~280 MB working set. On a Snapdragon 8 Gen 3, the retriever could run on the Hexagon NPU via ONNX Runtime's QNN execution provider for even faster inference."
-
----
-
-> [!TIP]
-> ## Quick Reference: The Numbers
->
-> | What | Size | Purpose |
-> |---|---|---|
-> | Teacher (BGE-Large) | 335M params / ~1.3 GB | Train only — discarded after |
-> | Student (MiniLM-L6) | 22M params / 22 MB (INT8) | Retriever — deployed |
-> | Cross-Encoder | ~80 MB | Re-ranker — optional |
-> | Phi-2 | 2.7B params / 1.66 GB (4-bit) | Generator — deployed |
-> | TinyLlama (backup) | 1.1B params / 638 MB (4-bit) | Lighter generator option |
-> | Total inference RAM | ~1.6-1.8 GB | On CPU, no GPU needed |
-> | Total inference VRAM | 0 GB | Everything runs on CPU |
+**"Why not distil the generator too?"** "Distilling a generative LLM needs a much larger teacher and far more
+compute; off-the-shelf 4-bit quantization gets the size down without training, which was the right trade-off
+for this project."
